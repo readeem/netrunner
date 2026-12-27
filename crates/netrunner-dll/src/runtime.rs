@@ -2,13 +2,14 @@ use std::cell::Cell;
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::fmt::Write as _;
 use std::fs::{File, OpenOptions};
-use std::io::{Read, Write};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use netrunner_core::config::{Config, CvarValue, MAX_CONFIG_BYTES};
+use netrunner_core::logging::BoundedLogger;
 use netrunner_core::pe::{PeLayout, parse_rtti_type_name};
 use netrunner_core::redstone::{CvarKind, UNPACK_PROBES, all_probe_anchors, should_mirror_log};
 use netrunner_core::scanner::{
@@ -74,7 +75,7 @@ pub fn run(self_module: HMODULE) {
     let (config, config_note) = load_config(&dll_dir);
 
     let log_path = dll_dir.join(&config.log_file);
-    let _ = GLOBAL_LOG.set(Mutex::new(Logger::open(&log_path)));
+    let _ = GLOBAL_LOG.set(Mutex::new(Logger::open(&log_path, config.max_log_bytes)));
     MIRROR_ALL_CATEGORIES.store(config.mirror_all_categories, Ordering::Relaxed);
 
     log_line(&format!(
@@ -87,16 +88,18 @@ pub fn run(self_module: HMODULE) {
     if !config.enabled {
         log_line("netrunner: disabled by configuration; leaving game untouched");
         log_line("netrunner: initialization complete");
+        flush_log();
         return;
     }
 
     log_line(&format!(
-        "config: probe_redstone_surfaces={} apply_cvar_overrides={} mirror_game_logs={} mirror_all_categories={} prefer_virtual_lan={} unpack_timeout_ms={} cvars={}",
+        "config: probe_redstone_surfaces={} apply_cvar_overrides={} mirror_game_logs={} mirror_all_categories={} prefer_virtual_lan={} max_log_bytes={} unpack_timeout_ms={} cvars={}",
         config.probe_redstone_surfaces,
         config.apply_cvar_overrides,
         config.mirror_game_logs,
         config.mirror_all_categories,
         config.prefer_virtual_lan,
+        config.max_log_bytes,
         config.unpack_timeout_ms,
         config.cvars.len()
     ));
@@ -109,6 +112,7 @@ pub fn run(self_module: HMODULE) {
     }
 
     log_line("netrunner: initialization complete");
+    flush_log();
 }
 
 fn inspect_and_instrument_host(config: &Config) {
@@ -766,31 +770,58 @@ pub(crate) fn log_line(msg: &str) {
     }
 }
 
+pub(crate) fn flush_log() {
+    if let Some(lock) = GLOBAL_LOG.get()
+        && let Ok(mut logger) = lock.lock()
+    {
+        logger.flush();
+    }
+}
+
+/// Best-effort non-blocking flush safe to invoke during `DLL_PROCESS_DETACH` under the loader lock.
+pub(crate) fn flush_log_nonblocking() {
+    if let Some(lock) = GLOBAL_LOG.get()
+        && let Ok(mut logger) = lock.try_lock()
+    {
+        logger.flush();
+    }
+}
+
 struct Logger {
     started: Instant,
-    file: Option<File>,
+    inner: BoundedLogger<File>,
 }
 
 impl Logger {
-    fn open(path: &Path) -> Self {
-        let file = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(path)
-            .ok();
+    fn open(path: &Path, max_bytes: usize) -> Self {
+        let file = if max_bytes == 0 {
+            None
+        } else {
+            OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(path)
+                .ok()
+        };
         Self {
             started: Instant::now(),
-            file,
+            inner: BoundedLogger::new(file, max_bytes),
         }
     }
 
+    fn elapsed_ms(&self) -> u64 {
+        u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+
     fn line(&mut self, msg: &str) {
-        if let Some(file) = self.file.as_mut() {
-            let ms = self.started.elapsed().as_millis();
-            let _ = writeln!(file, "[+{ms:06}ms] {msg}");
-            let _ = file.flush();
-        }
+        let ms = self.elapsed_ms();
+        self.inner.write_line(ms, msg);
+    }
+
+    fn flush(&mut self) {
+        let ms = self.elapsed_ms();
+        self.inner.flush(ms);
     }
 }
 

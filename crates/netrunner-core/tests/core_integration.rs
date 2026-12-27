@@ -1,6 +1,13 @@
+use std::cell::RefCell;
+use std::io::{self, Write};
 use std::net::{Ipv4Addr, SocketAddrV4};
+use std::rc::Rc;
 
 use netrunner_core::config::{Config, ConfigError, CvarValue, MAX_CONFIG_BYTES};
+use netrunner_core::logging::{
+    BoundedLogger, DEFAULT_MAX_LOG_BYTES, LOG_FLUSH_INTERVAL_MS, MAX_LOG_LINE_BYTES,
+    MAX_MAX_LOG_BYTES, MIN_MAX_LOG_BYTES,
+};
 use netrunner_core::network::{Ipv4Cidr, TelemetryEvent, UdpTelemetry, rank_adapter};
 use netrunner_core::pe::{PeLayout, find_import_iat_slots, parse_rtti_type_name};
 use netrunner_core::redstone::{CvarKind, UNPACK_PROBES, all_probe_anchors, should_mirror_log};
@@ -88,6 +95,7 @@ fn config_merges_overrides_and_rejects_untrusted_inputs() {
     let custom = Config::parse(
         r#"
         log_file = "session.log"
+        max_log_bytes = 1024
         unpack_timeout_ms = 500000
         [cvars]
         "RedstoneGlobals.PacketPayloadSize" = 1024
@@ -97,7 +105,14 @@ fn config_merges_overrides_and_rejects_untrusted_inputs() {
     .expect("valid custom config");
 
     assert_eq!(custom.log_file, "session.log");
+    assert_eq!(custom.max_log_bytes, MIN_MAX_LOG_BYTES);
     assert_eq!(custom.unpack_timeout_ms, 60_000);
+
+    let huge_cap = Config::parse("max_log_bytes = 999999999").expect("clamps upper bound");
+    assert_eq!(huge_cap.max_log_bytes, MAX_MAX_LOG_BYTES);
+    let disabled_log = Config::parse("max_log_bytes = 0").expect("allows zero to disable");
+    assert_eq!(disabled_log.max_log_bytes, 0);
+    assert_eq!(defaults.max_log_bytes, DEFAULT_MAX_LOG_BYTES);
     assert_eq!(
         custom.cvars.get("RedstoneGlobals.PacketPayloadSize"),
         Some(&CvarValue::Int(1024))
@@ -338,7 +353,13 @@ fn network_ranking_udp_telemetry_and_iat_parsing_work_end_to_end() {
             .any(|e| matches!(e, TelemetryEvent::PeerRxGap { gap_ms, .. } if *gap_ms >= 2_500))
     );
     assert!(
-        ev3.iter()
+        !ev3.iter()
+            .any(|e| matches!(e, TelemetryEvent::Summary { .. }))
+    );
+
+    let ev4 = telemetry.record_send(peer, 64, &[0xDD], 15_500);
+    assert!(
+        ev4.iter()
             .any(|e| matches!(e, TelemetryEvent::Summary { peers: 1, .. }))
     );
 
@@ -391,4 +412,85 @@ fn network_ranking_udp_telemetry_and_iat_parsing_work_end_to_end() {
             (None, thunk_rva + 8),
         ]
     );
+}
+
+#[derive(Clone, Default)]
+struct CountingSink {
+    buf: Rc<RefCell<Vec<u8>>>,
+    write_calls: Rc<RefCell<usize>>,
+}
+
+impl Write for CountingSink {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        *self.write_calls.borrow_mut() += 1;
+        self.buf.borrow_mut().extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn bounded_logger_batches_writes_deduplicates_and_enforces_size_cap() {
+    // 1. Batches lines in memory instead of issuing per-line writes, deduplicates repeats,
+    //    and flushes when the flush interval elapses.
+    let sink = CountingSink::default();
+    let mut logger = BoundedLogger::new(Some(sink.clone()), 4096);
+    logger.write_line(100, "first event");
+    logger.write_line(200, "repeated event");
+    logger.write_line(300, "repeated event");
+    logger.write_line(400, "repeated event");
+    assert_eq!(
+        *sink.write_calls.borrow(),
+        0,
+        "small writes within flush interval should stay buffered in memory"
+    );
+
+    logger.write_line(LOG_FLUSH_INTERVAL_MS + 100, "after interval");
+    assert_eq!(
+        *sink.write_calls.borrow(),
+        1,
+        "batched lines should flush in a single sequential write"
+    );
+    let output = String::from_utf8(sink.buf.borrow().clone()).unwrap();
+    assert!(output.contains("first event"));
+    assert!(output.contains("previous line repeated 2 times"));
+    assert!(output.contains("after interval"));
+
+    // 2. Truncates oversized single lines cleanly on UTF-8 boundaries.
+    let sink_trunc = CountingSink::default();
+    let mut trunc_logger = BoundedLogger::new(Some(sink_trunc.clone()), 4096);
+    let huge = "a".repeat(MAX_LOG_LINE_BYTES + 500);
+    trunc_logger.write_line(10, &huge);
+    trunc_logger.flush(10);
+    let trunc_out = String::from_utf8(sink_trunc.buf.borrow().clone()).unwrap();
+    assert!(trunc_out.len() < MAX_LOG_LINE_BYTES + 32);
+
+    // 3. Hard byte cap writes one final suppression notice and performs zero further writes.
+    let sink_cap = CountingSink::default();
+    let mut capped = BoundedLogger::new(Some(sink_cap.clone()), 120);
+    for i in 0..50u64 {
+        capped.write_line(i * 100, &format!("line number {i} with payload text"));
+    }
+    assert!(capped.is_capped());
+    let writes_at_cap = *sink_cap.write_calls.borrow();
+    let len_at_cap = sink_cap.buf.borrow().len();
+    for i in 50..200u64 {
+        capped.write_line(i * 1000, &format!("post cap line {i}"));
+    }
+    capped.flush(300_000);
+    assert_eq!(*sink_cap.write_calls.borrow(), writes_at_cap);
+    assert_eq!(sink_cap.buf.borrow().len(), len_at_cap);
+    let cap_out = String::from_utf8(sink_cap.buf.borrow().clone()).unwrap();
+    assert!(cap_out.contains("log size limit (120 bytes) reached; suppressing further writes"));
+
+    // 4. max_bytes == 0 performs zero writes.
+    let sink_off = CountingSink::default();
+    let mut disabled = BoundedLogger::new(Some(sink_off.clone()), 0);
+    disabled.write_line(10, "ignored");
+    disabled.flush(20);
+    assert_eq!(*sink_off.write_calls.borrow(), 0);
+    assert!(sink_off.buf.borrow().is_empty());
 }

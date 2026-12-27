@@ -70,7 +70,11 @@ if command -v wine >/dev/null 2>&1; then
   grep -q "warn: invalid " "$dir4/netrunner.log"
   grep -q "netrunner: initialization complete" "$dir4/netrunner.log"
 
-  echo "==> Wine E2E suite passed (4/4 cases)"
+  # Case 5: max_log_bytes = 0 runs cleanly without creating any log file on disk
+  dir5="$(run_case nolog 'max_log_bytes = 0')"
+  [[ ! -e "$dir5/netrunner.log" ]]
+
+  echo "==> Wine E2E suite passed (5/5 cases)"
 else
   if [[ "${NETRUNNER_REQUIRE_WINE:-0}" == "1" ]]; then
     echo "wine is required when NETRUNNER_REQUIRE_WINE=1" >&2

@@ -89,7 +89,7 @@ fn is_virtual_lan_adapter(description: &str) -> bool {
 /// Proxy/QUIC datagram payload threshold above which proxies like Hysteria2 fragment UDP packets.
 pub const PROXY_MTU_WARN_BYTES: usize = 1_180;
 const MAX_TRACKED_PEERS: usize = 32;
-const SUMMARY_INTERVAL_MS: u64 = 5_000;
+const SUMMARY_INTERVAL_MS: u64 = 15_000;
 const RX_GAP_WARN_MS: u64 = 2_500;
 const STORM_WINDOW_MS: u64 = 1_000;
 const STORM_PPS_THRESHOLD: u64 = 250;

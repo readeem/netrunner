@@ -3,6 +3,7 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
+use crate::logging::{DEFAULT_MAX_LOG_BYTES, MAX_MAX_LOG_BYTES, MIN_MAX_LOG_BYTES};
 use crate::network::Ipv4Cidr;
 
 pub const MAX_CONFIG_BYTES: usize = 64 * 1024;
@@ -34,6 +35,7 @@ impl fmt::Display for CvarValue {
 pub struct Config {
     pub enabled: bool,
     pub log_file: String,
+    pub max_log_bytes: usize,
     pub probe_redstone_surfaces: bool,
     pub apply_cvar_overrides: bool,
     pub mirror_game_logs: bool,
@@ -92,6 +94,7 @@ impl std::error::Error for ConfigError {}
 struct RawConfig {
     enabled: Option<bool>,
     log_file: Option<String>,
+    max_log_bytes: Option<usize>,
     probe_redstone_surfaces: Option<bool>,
     apply_cvar_overrides: Option<bool>,
     mirror_game_logs: Option<bool>,
@@ -109,6 +112,7 @@ impl Default for Config {
         Self {
             enabled: true,
             log_file: "netrunner.log".to_owned(),
+            max_log_bytes: DEFAULT_MAX_LOG_BYTES,
             probe_redstone_surfaces: true,
             apply_cvar_overrides: true,
             mirror_game_logs: true,
@@ -155,6 +159,13 @@ impl Config {
         if let Some(log_file) = raw.log_file {
             validate_log_filename(&log_file)?;
             config.log_file = log_file;
+        }
+        if let Some(max_log_bytes) = raw.max_log_bytes {
+            config.max_log_bytes = if max_log_bytes == 0 {
+                0
+            } else {
+                max_log_bytes.clamp(MIN_MAX_LOG_BYTES, MAX_MAX_LOG_BYTES)
+            };
         }
         if let Some(probe) = raw.probe_redstone_surfaces {
             config.probe_redstone_surfaces = probe;

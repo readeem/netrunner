@@ -4,6 +4,8 @@
 
 enabled = true
 log_file = "netrunner.log"
+# Per-session log file cap in bytes (default 2 MiB; clamped to 64 KiB..16 MiB, or 0 to disable file logging).
+max_log_bytes = 2097152
 probe_redstone_surfaces = true
 apply_cvar_overrides = true
 mirror_game_logs = true

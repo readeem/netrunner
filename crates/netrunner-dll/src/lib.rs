@@ -19,7 +19,7 @@ use windows_sys::Win32::Foundation::{HMODULE, TRUE};
 #[cfg(windows)]
 use windows_sys::Win32::System::LibraryLoader::DisableThreadLibraryCalls;
 #[cfg(windows)]
-use windows_sys::Win32::System::SystemServices::DLL_PROCESS_ATTACH;
+use windows_sys::Win32::System::SystemServices::{DLL_PROCESS_ATTACH, DLL_PROCESS_DETACH};
 #[cfg(windows)]
 use windows_sys::Win32::System::Threading::CreateThread;
 #[cfg(windows)]
@@ -57,6 +57,8 @@ pub unsafe extern "system" fn DllMain(
                 windows_sys::Win32::Foundation::CloseHandle(handle);
             }
         }
+    } else if fdw_reason == DLL_PROCESS_DETACH {
+        runtime::flush_log_nonblocking();
     }
     TRUE
 }

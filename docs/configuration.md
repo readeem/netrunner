@@ -10,6 +10,7 @@ Any invalid or oversized (`> 64 KiB`) `netrunner.toml` fails open: `netrunner` l
 |---|---|---|---|
 | `enabled` | `bool` | `true` | Set to `false` to pass through `version.dll` without probing or hooking. |
 | `log_file` | `string` | `"netrunner.log"` | Plain filename (no path separators) written in `SnowRunner/Sources/Bin/`. |
+| `max_log_bytes` | `usize` | `2097152` | Per-session log size cap in bytes (clamped to `65536..=16777216`, or `0` to disable writing a log file completely). |
 | `probe_redstone_surfaces` | `bool` | `true` | Log resolved Redstone `.rdata`/`.text` xref sites at startup. |
 | `apply_cvar_overrides` | `bool` | `true` | Apply built-in and `[cvars]` Redstone overrides and re-verify at `bind`/`GetAdaptersInfo`. |
 | `mirror_game_logs` | `bool` | `true` | Mirror Redstone, networking, matchmaking, and `L4+` engine logs into `netrunner.log`. |
@@ -46,6 +47,8 @@ Any key starting with `Redstone` (matching `Redstone<Group>.<Name>`) can be over
 
 ## Reading `netrunner.log`
 
+Log writes are buffered in memory (16 KiB buffer), flushed at most once every 15 seconds while active (plus once after startup and on process exit), deduplicate consecutive identical lines, and stop writing cleanly once `max_log_bytes` (default 2 MiB) is reached for the session. Set `max_log_bytes = 0` to run with zero log disk writes.
+
 Key log lines to confirm a healthy install:
 
 - `netrunner v<version> attached` -> `version.dll` loaded.
@@ -55,5 +58,5 @@ Key log lines to confirm a healthy install:
 - `iat.installed: WS2_32.dll!bind` (and `sendto`/`recvfrom`/`WSASendTo`/`WSARecvFrom`) -> UDP telemetry active.
 - `cvar.reapply_summary: trigger=bind reapplied=10` -> Startup reset detected and overrides restored right before co-op traffic begins.
 - `udp.max_payload: dir=tx bytes=1105 proxy_mtu_risk=false` -> Wire payloads stayed under proxy/VPN MTU limits.
-- `udp.summary: port=... active=[addr(+tx/+rx), ...]` -> Periodic per-peer packet flow every 5 seconds.
+- `udp.summary: port=... active=[addr(+tx/+rx), ...]` -> Periodic per-peer packet flow every 15 seconds.
 - `udp.storm:` / `udp.rx_gap:` -> Flags burst floods (`>= 250 pps` to one peer) or prolonged silence (`>= 2.5 s` without RX from an active peer).
