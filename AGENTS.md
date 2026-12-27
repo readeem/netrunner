@@ -18,6 +18,17 @@ Read `docs/research/` before designing hooks, touching Redstone cvars, or changi
 2. **Switching proxy DLLs to input or graphics libraries.** `dinput8.dll` and `dxgi.dll` conflict with steering wheels, controllers, overlays, and Proton translation layers. Keep `version.dll` as the proxy surface.
 3. **Testing timeout fixes on the host alone.** Redstone enforces channel timeouts on both ends (`REMOTE_CHANNEL_TIMEOUT`); validate timeout and MTU changes with the mod active on host and peers.
 
+## Where code lives
+
+- `crates/netrunner-core`: pure, platform-independent config, PE header parsing, Redstone anchor catalog, and scanner logic (`#![forbid(unsafe_code)]`).
+- `crates/netrunner-dll`: Windows x64 `cdylib` adapter producing `version.dll` (Win32 export forwarding, deferred post-SteamStub initialization, runtime probing, and x64 inline detours).
+- `crates/netrunner-test-host`: Windows x64 test executable linking `version.dll` to exercise the built proxy DLL end-to-end under Wine.
+- `tools`: build, check, and end-to-end test scripts wired into `mise tasks`.
+
+## Verifying
+
+Run `mise run check` before handoff (`mise tasks` lists narrower tasks including `build-dll`, `e2e`, `fix`, and `vulncheck`).
+
 ## Project status
 
-Early architecture phase (pre-scaffold). Locked decisions: Rust `cdylib` (`version.dll` proxy) cross-compiled from Linux, zero-config auto-detection for virtual LAN/tailnet interfaces with optional config overrides, and structured file logging first (evaluating in-game UI indicators later once engine internals are mapped).
+Phase 1 in progress: `version.dll` proxy, config/logging, deferred post-SteamStub unpack detection, and Redstone `.text`/`.rdata` xref probing are implemented; live Redstone cvar/logger hook signatures and Phase 2/3 transport work follow once verified against a live session log.
