@@ -139,6 +139,28 @@ impl Section {
     }
 }
 
+/// Resolves an MSVC x64 `RTTICompleteObjectLocator` type descriptor name from a vtable address.
+#[must_use]
+pub fn parse_rtti_type_name(image: &[u8], image_base: u64, vtable_va: u64) -> Option<String> {
+    let vtable_offset = usize::try_from(vtable_va.checked_sub(image_base)?).ok()?;
+    let locator_slot = vtable_offset.checked_sub(8)?;
+    let locator_va = read_u64(image, locator_slot)?;
+    let locator_offset = usize::try_from(locator_va.checked_sub(image_base)?).ok()?;
+    // x64 RTTICompleteObjectLocator: sig=1 (+0), pTypeDescriptor RVA (+12)
+    let sig = read_u32(image, locator_offset).ok()?;
+    if sig != 1 {
+        return None;
+    }
+    let td_rva = usize::try_from(read_u32(image, locator_offset.checked_add(12)?).ok()?).ok()?;
+    let name_start = td_rva.checked_add(16)?;
+    let tail = image.get(name_start..name_start.saturating_add(128).min(image.len()))?;
+    let nul = tail.iter().position(|&b| b == 0)?;
+    if nul == 0 {
+        return None;
+    }
+    String::from_utf8(tail[..nul].to_vec()).ok()
+}
+
 fn read_u16(bytes: &[u8], offset: usize) -> Result<u16, PeError> {
     let slice = bytes.get(offset..offset + 2).ok_or(PeError::Truncated)?;
     Ok(u16::from_le_bytes([slice[0], slice[1]]))
@@ -147,4 +169,11 @@ fn read_u16(bytes: &[u8], offset: usize) -> Result<u16, PeError> {
 fn read_u32(bytes: &[u8], offset: usize) -> Result<u32, PeError> {
     let slice = bytes.get(offset..offset + 4).ok_or(PeError::Truncated)?;
     Ok(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+}
+
+fn read_u64(bytes: &[u8], offset: usize) -> Option<u64> {
+    let slice = bytes.get(offset..offset.checked_add(8)?)?;
+    Some(u64::from_le_bytes([
+        slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7],
+    ]))
 }

@@ -179,6 +179,114 @@ pub fn find_pattern(haystack: &[u8], pattern: &[Option<u8>]) -> Vec<usize> {
     matches
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CvarInitSite {
+    pub instruction_rva: u32,
+    pub cvar_object_rva: u32,
+    pub ctor_rva: Option<u32>,
+}
+
+/// Decodes a standard Redstone static cvar initializer starting at `inst_rva` inside `.text`.
+/// Matches `lea rax, [rip+name]; xor r8d, r8d; movdqa [rsp+0x30], xmm0; lea rdx, [rsp+0x20];
+/// mov [rsp+0x20], rax; lea rcx, [rip+cvar_obj]; [call ctor]`.
+#[must_use]
+pub fn decode_cvar_init_site(text: &[u8], text_rva: u32, inst_rva: u32) -> Option<CvarInitSite> {
+    const EXPECTED_MID: &[u8] = &[
+        0x45, 0x33, 0xC0, // xor r8d, r8d
+        0x66, 0x0F, 0x7F, 0x44, 0x24, 0x30, // movdqa [rsp+0x30], xmm0
+        0x48, 0x8D, 0x54, 0x24, 0x20, // lea rdx, [rsp+0x20]
+        0x48, 0x89, 0x44, 0x24, 0x20, // mov [rsp+0x20], rax
+        0x48, 0x8D, 0x0D, // lea rcx, [rip + disp32]
+    ];
+
+    let off = usize::try_from(inst_rva.checked_sub(text_rva)?).ok()?;
+    let window = text.get(off..off + 38)?;
+    if window[0] != 0x48 || window[1] != 0x8D || window[2] != 0x05 {
+        return None;
+    }
+    if &window[7..29] != EXPECTED_MID {
+        return None;
+    }
+    let cvar_disp = i32::from_le_bytes([window[29], window[30], window[31], window[32]]);
+    let cvar_next_rip = inst_rva.wrapping_add(33);
+    let cvar_object_rva = cvar_next_rip.wrapping_add_signed(cvar_disp);
+
+    let ctor_rva = if window[33] == 0xE8 {
+        let rel = i32::from_le_bytes([window[34], window[35], window[36], window[37]]);
+        Some(inst_rva.wrapping_add(38).wrapping_add_signed(rel))
+    } else {
+        None
+    };
+
+    Some(CvarInitSite {
+        instruction_rva: inst_rva,
+        cvar_object_rva,
+        ctor_rva,
+    })
+}
+
+/// Finds the first near relative `call rel32` (`E8`) within `max_scan` bytes starting at `start_rva`.
+#[must_use]
+pub fn find_next_call_target(
+    text: &[u8],
+    text_rva: u32,
+    start_rva: u32,
+    max_scan: usize,
+) -> Option<(u32, u32)> {
+    let off = usize::try_from(start_rva.checked_sub(text_rva)?).ok()?;
+    let end = (off + max_scan).min(text.len().saturating_sub(5));
+    for i in off..=end {
+        if text[i] == 0xE8 {
+            let rel = i32::from_le_bytes([text[i + 1], text[i + 2], text[i + 3], text[i + 4]]);
+            let call_rva = text_rva.wrapping_add(u32::try_from(i).ok()?);
+            let target_rva = call_rva.wrapping_add(5).wrapping_add_signed(rel);
+            return Some((call_rva, target_rva));
+        }
+    }
+    None
+}
+
+/// Decodes the inner `log_v` function from a `log_printf` varargs wrapper and validates its
+/// non-RIP-relative 16-byte prologue for safe inline hooking.
+#[must_use]
+pub fn decode_log_v_from_wrapper(
+    text: &[u8],
+    text_rva: u32,
+    wrapper_rva: u32,
+) -> Option<(u32, usize)> {
+    const WRAPPER_PREFIX: &[u8] = &[
+        0x48, 0x83, 0xEC, 0x48, // sub rsp, 0x48
+        0x48, 0x8D, 0x44, 0x24, 0x78, // lea rax, [rsp+0x78]
+        0x48, 0x89, 0x44, 0x24, 0x30, // mov [rsp+0x30], rax
+        0x48, 0x8D, 0x44, 0x24, 0x30, // lea rax, [rsp+0x30]
+        0x48, 0x89, 0x44, 0x24, 0x28, // mov [rsp+0x28], rax
+        0x48, 0x8B, 0x44, 0x24, 0x70, // mov rax, [rsp+0x70]
+        0x48, 0x89, 0x44, 0x24, 0x20, // mov [rsp+0x20], rax
+        0xE8, // call log_v
+    ];
+    const LOG_V_PROLOGUE: &[u8] = &[
+        0x48, 0x89, 0x5C, 0x24, 0x08, // mov [rsp+0x08], rbx
+        0x48, 0x89, 0x6C, 0x24, 0x10, // mov [rsp+0x10], rbp
+        0x48, 0x89, 0x74, 0x24, 0x18, // mov [rsp+0x18], rsi
+        0x57, // push rdi
+    ];
+
+    let off = usize::try_from(wrapper_rva.checked_sub(text_rva)?).ok()?;
+    let wrapper = text.get(off..off + 39)?;
+    if &wrapper[..35] != WRAPPER_PREFIX {
+        return None;
+    }
+    let rel = i32::from_le_bytes([wrapper[35], wrapper[36], wrapper[37], wrapper[38]]);
+    let log_v_rva = wrapper_rva.wrapping_add(39).wrapping_add_signed(rel);
+
+    let log_v_off = usize::try_from(log_v_rva.checked_sub(text_rva)?).ok()?;
+    let prologue = text.get(log_v_off..log_v_off + LOG_V_PROLOGUE.len())?;
+    if prologue != LOG_V_PROLOGUE {
+        return None;
+    }
+    Some((log_v_rva, LOG_V_PROLOGUE.len()))
+}
+
 /// Computes Shannon entropy in bits/byte over a byte sample (encrypted `.text` is ~7.99; x64 code is ~6.0-6.7).
 #[must_use]
 #[allow(clippy::cast_precision_loss)]

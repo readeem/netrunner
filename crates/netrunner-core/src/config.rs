@@ -28,10 +28,14 @@ impl fmt::Display for CvarValue {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct Config {
     pub enabled: bool,
     pub log_file: String,
     pub probe_redstone_surfaces: bool,
+    pub apply_cvar_overrides: bool,
+    pub mirror_game_logs: bool,
+    pub mirror_all_categories: bool,
     pub prefer_virtual_lan: bool,
     pub unpack_timeout_ms: u64,
     pub cvars: BTreeMap<String, CvarValue>,
@@ -81,6 +85,9 @@ struct RawConfig {
     enabled: Option<bool>,
     log_file: Option<String>,
     probe_redstone_surfaces: Option<bool>,
+    apply_cvar_overrides: Option<bool>,
+    mirror_game_logs: Option<bool>,
+    mirror_all_categories: Option<bool>,
     prefer_virtual_lan: Option<bool>,
     unpack_timeout_ms: Option<u64>,
     #[serde(default)]
@@ -93,6 +100,9 @@ impl Default for Config {
             enabled: true,
             log_file: "netrunner.log".to_owned(),
             probe_redstone_surfaces: true,
+            apply_cvar_overrides: true,
+            mirror_game_logs: true,
+            mirror_all_categories: false,
             prefer_virtual_lan: true,
             unpack_timeout_ms: 15_000,
             cvars: default_cvar_overrides(),
@@ -135,6 +145,15 @@ impl Config {
         }
         if let Some(probe) = raw.probe_redstone_surfaces {
             config.probe_redstone_surfaces = probe;
+        }
+        if let Some(apply) = raw.apply_cvar_overrides {
+            config.apply_cvar_overrides = apply;
+        }
+        if let Some(mirror) = raw.mirror_game_logs {
+            config.mirror_game_logs = mirror;
+        }
+        if let Some(mirror_all) = raw.mirror_all_categories {
+            config.mirror_all_categories = mirror_all;
         }
         if let Some(prefer) = raw.prefer_virtual_lan {
             config.prefer_virtual_lan = prefer;
@@ -180,18 +199,40 @@ fn validate_cvar_name(name: &str) -> Result<(), ConfigError> {
 }
 
 fn default_cvar_overrides() -> BTreeMap<String, CvarValue> {
+    // Stock defaults verified against live SnowRunner memory (build 1.907887.SNOW_DLC_19):
+    // - ConnectionDropReceiveTimeout: 12000 ms
+    // - ConnectionDropMinActiveTime: 12000 ms
+    // - DeathRecoveryTime: 15000 ms
+    // - ConnectAttempts: 3, ReconnectAttempts: 4
+    // - ConnectRequestTimeoutMs / EstablishTimeoutMs: 16000 ms
+    // - RetainLostPacketsMs: 5000 ms
+    // - PacketPayloadSize: 1264 B (exceeds ~1180 B QUIC/proxy datagram MTUs)
+    // Intentionally NOT overridden: TimeoutMinMs (150 ms RTO floor), InitialTimeout (1000 ms),
+    // and IceConnectionTimeoutMs (already 180000 ms).
     BTreeMap::from([
         (
             "RedstoneChannelManager.ConnectionDropReceiveTimeout".to_owned(),
-            CvarValue::Float(30.0),
+            CvarValue::Int(30_000),
         ),
         (
-            "RedstoneChannelManager.InitialTimeout".to_owned(),
-            CvarValue::Float(30.0),
+            "RedstoneChannelManager.ConnectionDropMinActiveTime".to_owned(),
+            CvarValue::Int(30_000),
+        ),
+        (
+            "RedstoneChannelManager.DeathRecoveryTime".to_owned(),
+            CvarValue::Int(30_000),
+        ),
+        (
+            "RedstoneChannelManager.ConnectAttempts".to_owned(),
+            CvarValue::Int(6),
         ),
         (
             "RedstoneChannelManager.ReconnectAttempts".to_owned(),
             CvarValue::Int(10),
+        ),
+        (
+            "RedstoneDeliveryChannel.ConnectRequestTimeoutMs".to_owned(),
+            CvarValue::Int(30_000),
         ),
         (
             "RedstoneDeliveryChannel.EstablishTimeoutMs".to_owned(),
@@ -202,18 +243,9 @@ fn default_cvar_overrides() -> BTreeMap<String, CvarValue> {
             CvarValue::Int(15_000),
         ),
         (
-            "RedstoneDeliveryConnection.TimeoutMinMs".to_owned(),
-            CvarValue::Int(5_000),
-        ),
-        (
             "RedstoneGlobals.EnableIceKeepAlives".to_owned(),
             CvarValue::Bool(true),
         ),
-        (
-            "RedstoneGlobals.IceConnectionTimeoutMs".to_owned(),
-            CvarValue::Int(30_000),
-        ),
-        // Stay below ~1180 B QUIC/proxy datagram and VPN tunnel MTUs to avoid fragmentation.
         (
             "RedstoneGlobals.PacketPayloadSize".to_owned(),
             CvarValue::Int(1_100),

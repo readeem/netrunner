@@ -1,7 +1,10 @@
 use netrunner_core::config::{Config, ConfigError, CvarValue, MAX_CONFIG_BYTES};
-use netrunner_core::pe::PeLayout;
-use netrunner_core::redstone::{UNPACK_PROBES, all_probe_anchors};
-use netrunner_core::scanner::{find_pattern, parse_pattern, probe_anchors, shannon_entropy};
+use netrunner_core::pe::{PeLayout, parse_rtti_type_name};
+use netrunner_core::redstone::{CvarKind, UNPACK_PROBES, all_probe_anchors, should_mirror_log};
+use netrunner_core::scanner::{
+    decode_cvar_init_site, decode_log_v_from_wrapper, find_next_call_target, find_pattern,
+    parse_pattern, probe_anchors, shannon_entropy,
+};
 
 fn build_synthetic_pe(text: &[u8], rdata: &[u8]) -> Vec<u8> {
     let text_rva: u32 = 0x1000;
@@ -190,4 +193,81 @@ fn pe_parser_and_scanner_detect_unpacked_redstone_surfaces() {
     let pattern = parse_pattern("48 8D 0D ?? ?? ?? ?? 90").expect("valid pattern");
     let pattern_hits = find_pattern(&unpacked_text, &pattern);
     assert_eq!(pattern_hits, vec![0x10, 0x40, 0x70]);
+}
+
+#[test]
+fn decoders_resolve_saber_cvar_rtti_and_logger_wrapper() {
+    let text_rva = 0x1000u32;
+    let rdata_rva = 0x2000u32;
+    let image_base = 0x1_4000_0000u64;
+
+    // 1. Build a synthetic CVar static initializer at text+0x20 pointing to cvar_obj at 0x2800.
+    let mut text = vec![0x90u8; 0x200];
+    let inst_rva = text_rva + 0x20;
+    let str_disp = i32::try_from(i64::from(rdata_rva) - i64::from(inst_rva + 7)).unwrap();
+    let cvar_obj_rva = 0x2800u32;
+    let cvar_disp = i32::try_from(i64::from(cvar_obj_rva) - i64::from(inst_rva + 33)).unwrap();
+    let mut init = Vec::new();
+    init.extend_from_slice(&[0x48, 0x8D, 0x05]);
+    init.extend_from_slice(&str_disp.to_le_bytes());
+    init.extend_from_slice(&[
+        0x45, 0x33, 0xC0, 0x66, 0x0F, 0x7F, 0x44, 0x24, 0x30, 0x48, 0x8D, 0x54, 0x24, 0x20, 0x48,
+        0x89, 0x44, 0x24, 0x20, 0x48, 0x8D, 0x0D,
+    ]);
+    init.extend_from_slice(&cvar_disp.to_le_bytes());
+    init.extend_from_slice(&[0xC7, 0x44, 0x24, 0x28, 0xFF]);
+    text[0x20..0x20 + init.len()].copy_from_slice(&init);
+
+    let decoded_cvar =
+        decode_cvar_init_site(&text, text_rva, inst_rva).expect("decode cvar init site");
+    assert_eq!(decoded_cvar.cvar_object_rva, cvar_obj_rva);
+
+    // 2. Build a synthetic log_printf wrapper at text+0x80 calling log_v at text+0xC0.
+    let wrapper_rva = text_rva + 0x80;
+    let log_v_rva = text_rva + 0xC0;
+    let rel_to_log_v = i32::try_from(i64::from(log_v_rva) - i64::from(wrapper_rva + 39)).unwrap();
+    let mut wrapper = vec![
+        0x48, 0x83, 0xEC, 0x48, 0x48, 0x8D, 0x44, 0x24, 0x78, 0x48, 0x89, 0x44, 0x24, 0x30, 0x48,
+        0x8D, 0x44, 0x24, 0x30, 0x48, 0x89, 0x44, 0x24, 0x28, 0x48, 0x8B, 0x44, 0x24, 0x70, 0x48,
+        0x89, 0x44, 0x24, 0x20, 0xE8,
+    ];
+    wrapper.extend_from_slice(&rel_to_log_v.to_le_bytes());
+    text[0x80..0x80 + wrapper.len()].copy_from_slice(&wrapper);
+    text[0xC0..0xD0].copy_from_slice(&[
+        0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x6C, 0x24, 0x10, 0x48, 0x89, 0x74, 0x24, 0x18,
+        0x57,
+    ]);
+
+    // Emit a call to wrapper at text+0x60 and resolve end-to-end.
+    let call_site_rva = text_rva + 0x60;
+    let rel_to_wrapper =
+        i32::try_from(i64::from(wrapper_rva) - i64::from(call_site_rva + 5)).unwrap();
+    text[0x60] = 0xE8;
+    text[0x61..0x65].copy_from_slice(&rel_to_wrapper.to_le_bytes());
+    assert_eq!(
+        find_next_call_target(&text, text_rva, call_site_rva, 16),
+        Some((call_site_rva, wrapper_rva))
+    );
+    assert_eq!(
+        decode_log_v_from_wrapper(&text, text_rva, wrapper_rva),
+        Some((log_v_rva, 16))
+    );
+
+    // 3. Build synthetic MSVC x64 RTTI in .rdata and classify it.
+    let mut rdata = vec![0u8; 0x200];
+    let td_rva = rdata_rva + 0x100;
+    rdata[0x110..0x110 + 26].copy_from_slice(b".?AV?$apCFG_VAR_IMPL@H$04@\0"[..26].as_ref());
+    let col_rva = rdata_rva + 0x40;
+    rdata[0x40..0x44].copy_from_slice(&1u32.to_le_bytes());
+    rdata[0x4C..0x50].copy_from_slice(&td_rva.to_le_bytes());
+    let vtable_rva = rdata_rva + 0x18;
+    rdata[0x10..0x18].copy_from_slice(&(image_base + u64::from(col_rva)).to_le_bytes());
+
+    let image = build_synthetic_pe(&text, &rdata);
+    let rtti = parse_rtti_type_name(&image, image_base, image_base + u64::from(vtable_rva))
+        .expect("parse synthetic RTTI");
+    assert_eq!(CvarKind::from_rtti_name(&rtti), Some(CvarKind::Int32));
+    assert!(should_mirror_log(2, "network/mesh_host", false));
+    assert!(!should_mirror_log(2, "render/shadows", false));
+    assert!(should_mirror_log(3, "render/shadows", false));
 }
