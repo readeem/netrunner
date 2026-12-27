@@ -46,7 +46,7 @@ type FnWsaRecvFrom = unsafe extern "system" fn(
     LPWSAOVERLAPPED_COMPLETION_ROUTINE,
 ) -> c_int;
 
-static PREFER_VIRTUAL_LAN: AtomicBool = AtomicBool::new(true);
+static PREFER_VIRTUAL_LAN: AtomicBool = AtomicBool::new(false);
 static PREFERRED_CIDRS: OnceLock<Vec<Ipv4Cidr>> = OnceLock::new();
 static START_TIME: OnceLock<Instant> = OnceLock::new();
 static TELEMETRY: OnceLock<Mutex<UdpTelemetry>> = OnceLock::new();

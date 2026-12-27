@@ -69,6 +69,7 @@ with zipfile.ZipFile(out_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslev
     add_bytes(zf, "version.dll", open("dist/version.dll", "rb").read())
     add_bytes(zf, "netrunner.example.toml", open("netrunner.example.toml", "rb").read())
     add_bytes(zf, "INSTALL.txt", install_txt.encode("utf-8"))
+    add_bytes(zf, "LICENSE", open("LICENSE", "rb").read())
 EOF
 
 (

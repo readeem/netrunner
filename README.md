@@ -61,3 +61,7 @@ mise run vulncheck  # dependency advisory scan
 
 - [Configuration and Diagnostics](docs/configuration.md)
 - [SnowRunner Redstone Netcode Analysis](docs/redstone-netcode.md)
+
+## License
+
+[MIT](LICENSE)
