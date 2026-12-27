@@ -248,11 +248,13 @@ Every Saber `LOG(...)` macro site (such as `Session DisconnectPeer() called`, `O
 ### Verified Network Import Surface (`IPHLPAPI` / `WS2_32`)
 
 - `VERSION.dll` static imports used by `SnowRunner.exe`: `GetFileVersionInfoSizeW`, `GetFileVersionInfoW`, `VerQueryValueA`, `VerQueryValueW` (the proxy exports all 17 standard `VERSION.dll` symbols cleanly via `.def`).
-- `IPHLPAPI.DLL` static imports: **only `GetAdaptersInfo`** (ordinal/hint 64), making it the exact clean Phase 3 seam for virtual LAN / Tailnet adapter prioritization.
-- `WS2_32.dll` static imports include `WSASocketA/W`, `WSASendTo`, `WSARecvFrom`, `getaddrinfo`, `inet_pton`, `inet_ntop`.
+- `IPHLPAPI.DLL` static imports: **only `GetAdaptersInfo`** (named import, hint 64). Verified IAT hook attaches cleanly at runtime and can reorder the `IP_ADAPTER_INFO` linked list in-place (preserving caller-owned buffer layout and secondary `IP_ADDR_STRING` chains) to promote Tailnet (`100.64.0.0/10`), virtual LAN adapters, or user-configured `preferred_cidrs` to slot 0.
+- `WS2_32.dll` static imports:
+  - Named imports include `WSASendTo`, `WSARecvFrom`, `WSASend`, `WSARecv`, `WSASocketA`, `WSASocketW`, `getaddrinfo`, `inet_pton`, `inet_ntop`.
+  - Classic Berkeley socket functions (`bind`, `sendto`, `recvfrom`) are imported **by ordinal**, not by name. Matching IAT thunk pointers against `GetProcAddress(GetModuleHandleA("WS2_32.dll"), name)` resolves and patches all 5 UDP telemetry hooks (`bind`, `sendto`, `recvfrom`, `WSASendTo`, `WSARecvFrom`) cleanly without hardcoding ordinals.
 
 ## Next Steps
 
-1. Run a real co-op session with `version.dll` installed on host and peers to verify the tuned `Redstone*` defaults (`PacketPayloadSize = 1100`, 30 s drop/establish timeouts, 15 s lost-packet retention) and capture live `game[L...]` logs during multi-peer joins.
+1. Run a real co-op session with `version.dll` installed on host and peers to verify the tuned `Redstone*` defaults (`PacketPayloadSize = 1100`, 30 s drop/establish timeouts, 15 s lost-packet retention), observe `adapter.seen`/`adapter.reordered` and `udp.*` wire telemetry, and capture live `game[L...]` logs during multi-peer joins.
 2. If release builds gate `log_printf` before calling `log_v` during co-op, inspect the call-site gate (`cmp eax, 2`) and hook/raise the verbosity gate or secondary sink `log_b` (`0x177bed0`).
-3. Implement Phase 3 `IPHLPAPI!GetAdaptersInfo` prioritization for virtual LAN / tailnet (`100.64.0.0/10` and private mesh) adapters.
+3. If multi-peer join kicks persist with Phase 1 + Phase 3 active, use the captured `netrunner.log` (`udp.*` + `game[L...]`) to build the targeted Phase 2 root-cause patch.

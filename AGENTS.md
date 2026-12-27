@@ -31,4 +31,4 @@ Run `mise run check` before handoff (`mise tasks` lists narrower tasks including
 
 ## Project status
 
-Phase 1 implemented and verified on SnowRunner: `version.dll` proxy, config/logging, post-SteamStub unpack detection, dynamic RTTI-verified `apCFG_VAR` Redstone CVar overrides, and dynamic `log_v` inline detour are live. Co-op session log capture, Phase 2 root-cause patching, and Phase 3 `GetAdaptersInfo` virtual LAN prioritization follow.
+Phase 1 and Phase 3 (adapter prioritization + wire telemetry) are live and verified on SnowRunner: `version.dll` proxy, config/logging, post-SteamStub unpack detection, RTTI-verified `apCFG_VAR` Redstone CVar overrides, `log_v` inline detour, `IPHLPAPI!GetAdaptersInfo` virtual LAN/Tailnet reordering, and `WS2_32` UDP telemetry IAT hooks all attach cleanly. Next: live co-op session testing and Phase 2 root-cause patching if multi-peer join kicks persist.
