@@ -74,7 +74,13 @@ if command -v wine >/dev/null 2>&1; then
   dir5="$(run_case nolog 'max_log_bytes = 0')"
   [[ ! -e "$dir5/netrunner.log" ]]
 
-  echo "==> Wine E2E suite passed (5/5 cases)"
+  # Case 6: log_udp_telemetry = false still hooks bind for CVar reapply without UDP send/recv hooks
+  dir6="$(run_case notelem 'log_udp_telemetry = false')"
+  grep -q "iat.installed: WS2_32.dll!bind" "$dir6/netrunner.log"
+  ! grep -q "iat.installed: WS2_32.dll!sendto" "$dir6/netrunner.log"
+  ! grep -q "udp.bind:" "$dir6/netrunner.log"
+
+  echo "==> Wine E2E suite passed (6/6 cases)"
 else
   if [[ "${NETRUNNER_REQUIRE_WINE:-0}" == "1" ]]; then
     echo "wine is required when NETRUNNER_REQUIRE_WINE=1" >&2

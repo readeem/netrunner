@@ -142,53 +142,15 @@ pub fn probe_anchors(
     results
 }
 
-/// Parses an IDA-style hex pattern such as `"48 8D 0D ?? ?? ?? ?? E8"`.
-#[must_use]
-pub fn parse_pattern(pattern: &str) -> Option<Vec<Option<u8>>> {
-    let mut out = Vec::new();
-    for token in pattern.split_whitespace() {
-        if token == "?" || token == "??" {
-            out.push(None);
-        } else if token.len() == 2 {
-            out.push(Some(u8::from_str_radix(token, 16).ok()?));
-        } else {
-            return None;
-        }
-    }
-    if out.is_empty() { None } else { Some(out) }
-}
-
-/// Finds all byte offsets matching a masked pattern.
-#[must_use]
-pub fn find_pattern(haystack: &[u8], pattern: &[Option<u8>]) -> Vec<usize> {
-    if pattern.is_empty() || pattern.len() > haystack.len() {
-        return Vec::new();
-    }
-    let mut matches = Vec::new();
-    let limit = haystack.len() - pattern.len();
-    'outer: for i in 0..=limit {
-        for (offset, expected) in pattern.iter().enumerate() {
-            if let Some(byte) = expected
-                && haystack[i + offset] != *byte
-            {
-                continue 'outer;
-            }
-        }
-        matches.push(i);
-    }
-    matches
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CvarInitSite {
     pub instruction_rva: u32,
     pub cvar_object_rva: u32,
-    pub ctor_rva: Option<u32>,
 }
 
 /// Decodes a standard Redstone static cvar initializer starting at `inst_rva` inside `.text`.
 /// Matches `lea rax, [rip+name]; xor r8d, r8d; movdqa [rsp+0x30], xmm0; lea rdx, [rsp+0x20];
-/// mov [rsp+0x20], rax; lea rcx, [rip+cvar_obj]; [call ctor]`.
+/// mov [rsp+0x20], rax; lea rcx, [rip+cvar_obj]`.
 #[must_use]
 pub fn decode_cvar_init_site(text: &[u8], text_rva: u32, inst_rva: u32) -> Option<CvarInitSite> {
     const EXPECTED_MID: &[u8] = &[
@@ -200,7 +162,7 @@ pub fn decode_cvar_init_site(text: &[u8], text_rva: u32, inst_rva: u32) -> Optio
     ];
 
     let off = usize::try_from(inst_rva.checked_sub(text_rva)?).ok()?;
-    let window = text.get(off..off + 38)?;
+    let window = text.get(off..off + 33)?;
     if window[0] != 0x48 || window[1] != 0x8D || window[2] != 0x05 {
         return None;
     }
@@ -211,17 +173,9 @@ pub fn decode_cvar_init_site(text: &[u8], text_rva: u32, inst_rva: u32) -> Optio
     let cvar_next_rip = inst_rva.wrapping_add(33);
     let cvar_object_rva = cvar_next_rip.wrapping_add_signed(cvar_disp);
 
-    let ctor_rva = if window[33] == 0xE8 {
-        let rel = i32::from_le_bytes([window[34], window[35], window[36], window[37]]);
-        Some(inst_rva.wrapping_add(38).wrapping_add_signed(rel))
-    } else {
-        None
-    };
-
     Some(CvarInitSite {
         instruction_rva: inst_rva,
         cvar_object_rva,
-        ctor_rva,
     })
 }
 
@@ -233,8 +187,15 @@ pub fn find_next_call_target(
     start_rva: u32,
     max_scan: usize,
 ) -> Option<(u32, u32)> {
+    if text.len() < 5 {
+        return None;
+    }
     let off = usize::try_from(start_rva.checked_sub(text_rva)?).ok()?;
-    let end = (off + max_scan).min(text.len().saturating_sub(5));
+    let limit = text.len() - 5;
+    if off > limit {
+        return None;
+    }
+    let end = off.saturating_add(max_scan).min(limit);
     for i in off..=end {
         if text[i] == 0xE8 {
             let rel = i32::from_le_bytes([text[i + 1], text[i + 2], text[i + 3], text[i + 4]]);
@@ -301,54 +262,6 @@ pub fn validate_log_b_prologue(text: &[u8], text_rva: u32, fn_rva: u32) -> Optio
     let off = usize::try_from(fn_rva.checked_sub(text_rva)?).ok()?;
     let prologue = text.get(off..off + LOG_B_PROLOGUE.len())?;
     (prologue == LOG_B_PROLOGUE).then_some((fn_rva, LOG_B_PROLOGUE.len()))
-}
-
-/// Scans `.text` for RIP-relative `MOV` (`8B`/`89`/`0F B6`/`F3 0F 10`) or `LEA` (`8D`)
-/// instructions referencing any RVA in `targets`.
-#[must_use]
-pub fn find_rip_data_refs(text: &[u8], text_rva: u32, targets: &[u32]) -> Vec<(u32, u32)> {
-    if text.len() < 7 || targets.is_empty() {
-        return Vec::new();
-    }
-    let mut sorted = targets.to_vec();
-    sorted.sort_unstable();
-    sorted.dedup();
-
-    let mut hits = Vec::new();
-    let limit = text.len() - 6;
-    for i in 0..=limit {
-        let b0 = text[i];
-        // Match 6-byte RIP-relative (`8B/89/8D/3B/39/0F B6` with ModRM mod=00, rm=101)
-        let (inst_len, disp_off) =
-            if matches!(b0, 0x8B | 0x89 | 0x8D | 0x3B | 0x39) && (text[i + 1] & 0xC7) == 0x05 {
-                (6usize, 2usize)
-            } else if (b0 == 0x48 || b0 == 0x4C || b0 == 0x44)
-                && i + 7 <= text.len()
-                && matches!(text[i + 1], 0x8B | 0x89 | 0x8D | 0x3B | 0x39)
-                && (text[i + 2] & 0xC7) == 0x05
-            {
-                (7usize, 3usize)
-            } else {
-                continue;
-            };
-        let disp = i32::from_le_bytes([
-            text[i + disp_off],
-            text[i + disp_off + 1],
-            text[i + disp_off + 2],
-            text[i + disp_off + 3],
-        ]);
-        let Ok(off_u32) = u32::try_from(i) else {
-            break;
-        };
-        let inst_rva = text_rva.wrapping_add(off_u32);
-        let target = inst_rva
-            .wrapping_add(u32::try_from(inst_len).unwrap_or(6))
-            .wrapping_add_signed(disp);
-        if sorted.binary_search(&target).is_ok() {
-            hits.push((inst_rva, target));
-        }
-    }
-    hits
 }
 
 /// Computes Shannon entropy in bits/byte over a byte sample (encrypted `.text` is ~7.99; x64 code is ~6.0-6.7).

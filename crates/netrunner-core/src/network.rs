@@ -195,6 +195,7 @@ struct PeerStats {
     rx_bytes: u64,
     interval_tx: u64,
     interval_rx: u64,
+    last_seen_ms: u64,
     last_rx_ms: Option<u64>,
     gap_warned: bool,
     tx_window_start_ms: u64,
@@ -288,9 +289,18 @@ impl UdpTelemetry {
     ) {
         let is_new = !self.peers.contains_key(&peer);
         if is_new && self.peers.len() >= MAX_TRACKED_PEERS {
-            return;
+            // Evict the least-recently-active peer so long multi-session play keeps tracking new peers.
+            if let Some(oldest) = self
+                .peers
+                .iter()
+                .min_by_key(|(_, stats)| stats.last_seen_ms)
+                .map(|(&addr, _)| addr)
+            {
+                self.peers.remove(&oldest);
+            }
         }
         let stats = self.peers.entry(peer).or_default();
+        stats.last_seen_ms = now_ms;
         if is_new {
             stats.tx_window_start_ms = now_ms;
             events.push(TelemetryEvent::NewPeer { peer, direction });

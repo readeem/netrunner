@@ -47,6 +47,7 @@ type FnWsaRecvFrom = unsafe extern "system" fn(
 ) -> c_int;
 
 static PREFER_VIRTUAL_LAN: AtomicBool = AtomicBool::new(false);
+static LOG_UDP_TELEMETRY: AtomicBool = AtomicBool::new(false);
 static PREFERRED_CIDRS: OnceLock<Vec<Ipv4Cidr>> = OnceLock::new();
 static START_TIME: OnceLock<Instant> = OnceLock::new();
 static TELEMETRY: OnceLock<Mutex<UdpTelemetry>> = OnceLock::new();
@@ -60,20 +61,23 @@ static ORIG_WSA_RECVFROM: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut(
 
 pub fn install(host_base: *mut u8, image: &[u8], config: &Config) {
     PREFER_VIRTUAL_LAN.store(config.prefer_virtual_lan, Ordering::Relaxed);
+    LOG_UDP_TELEMETRY.store(config.log_udp_telemetry, Ordering::Relaxed);
     let _ = PREFERRED_CIDRS.set(config.preferred_cidrs.clone());
     let _ = START_TIME.set(Instant::now());
     let _ = TELEMETRY.set(Mutex::new(UdpTelemetry::default()));
 
-    install_one(
-        host_base,
-        image,
-        "IPHLPAPI.DLL",
-        "GetAdaptersInfo",
-        (detour_get_adapters_info as *const ()).cast::<c_void>(),
-        &ORIG_GET_ADAPTERS_INFO,
-    );
+    if config.apply_cvar_overrides || config.prefer_virtual_lan || config.log_udp_telemetry {
+        install_one(
+            host_base,
+            image,
+            "IPHLPAPI.DLL",
+            "GetAdaptersInfo",
+            (detour_get_adapters_info as *const ()).cast::<c_void>(),
+            &ORIG_GET_ADAPTERS_INFO,
+        );
+    }
 
-    if config.log_udp_telemetry {
+    if config.apply_cvar_overrides || config.log_udp_telemetry {
         install_one(
             host_base,
             image,
@@ -82,6 +86,9 @@ pub fn install(host_base: *mut u8, image: &[u8], config: &Config) {
             (detour_bind as *const ()).cast::<c_void>(),
             &ORIG_BIND,
         );
+    }
+
+    if config.log_udp_telemetry {
         install_one(
             host_base,
             image,
@@ -125,8 +132,7 @@ fn install_one(
     detour: *const c_void,
     slot: &AtomicPtr<c_void>,
 ) {
-    if let Some(orig) = unsafe { install_iat_hook(host_base, image, dll, name, detour) } {
-        slot.store(orig.cast_mut(), Ordering::Release);
+    if unsafe { install_iat_hook(host_base, image, dll, name, detour, slot) } {
         log_line(&format!("iat.installed: {dll}!{name}"));
     } else {
         log_line(&format!("iat.skipped: {dll}!{name} (not imported)"));
@@ -155,6 +161,7 @@ unsafe extern "system" fn detour_get_adapters_info(
         ptrs.push(cur);
         cur = unsafe { (*cur).Next };
     }
+    let tail_next = cur;
 
     let mut ranked: Vec<(u8, usize, String, String, IP_ADAPTER_INFO)> =
         Vec::with_capacity(ptrs.len());
@@ -170,23 +177,23 @@ unsafe extern "system" fn detour_get_adapters_info(
     }
 
     if PREFER_VIRTUAL_LAN.load(Ordering::Relaxed) && ranked.len() > 1 {
-        let before_first = ranked[0].1;
         ranked.sort_by_key(|(rank, orig_idx, _, _, _)| (*rank, *orig_idx));
-        if ranked[0].1 != before_first {
-            // Write sorted values back into the original caller-owned node slots and relink Next.
+        let changed = ranked.iter().enumerate().any(|(i, r)| r.1 != i);
+        if changed {
+            // Write sorted values back into the original caller-owned node slots and preserve tail.
             for (i, &dst_ptr) in ptrs.iter().enumerate() {
                 let mut val = ranked[i].4;
                 val.Next = if i + 1 < ptrs.len() {
                     ptrs[i + 1]
                 } else {
-                    std::ptr::null_mut()
+                    tail_next
                 };
                 unsafe {
                     dst_ptr.write(val);
                 }
             }
             log_line(&format!(
-                "adapter.reordered: promoted ip={} desc={:?} rank={} to slot 0",
+                "adapter.reordered: slot0 ip={} desc={:?} rank={}",
                 ranked[0].2, ranked[0].3, ranked[0].0
             ));
         }
@@ -204,6 +211,7 @@ unsafe extern "system" fn detour_bind(s: SOCKET, name: *const SOCKADDR, namelen:
     let orig: FnBind = unsafe { std::mem::transmute(orig_ptr) };
     let ret = unsafe { orig(s, name, namelen) };
     if ret == 0
+        && LOG_UDP_TELEMETRY.load(Ordering::Relaxed)
         && let Some(addr) = unsafe { sockaddr_ipv4(name, namelen) }
         && let Some(lock) = TELEMETRY.get()
         && let Ok(mut telemetry) = lock.lock()
@@ -279,6 +287,17 @@ unsafe extern "system" fn detour_wsa_sendto(
     if orig_ptr.is_null() {
         return -1;
     }
+    // Capture send metadata and sample before forwarding so overlapped IOCP completion
+    // cannot race with or free caller-owned WSABUF memory before we inspect it.
+    let peer = unsafe { sockaddr_ipv4(to, tolen) };
+    let planned_len = unsafe { sum_wsabuf_len(buffers, buffer_count) };
+    let mut pre_sample = [0u8; 32];
+    let pre_sample_len = unsafe {
+        let head = first_wsabuf_head(buffers, buffer_count, planned_len);
+        pre_sample[..head.len()].copy_from_slice(head);
+        head.len()
+    };
+
     let orig: FnWsaSendTo = unsafe { std::mem::transmute(orig_ptr) };
     let ret = unsafe {
         orig(
@@ -294,16 +313,17 @@ unsafe extern "system" fn detour_wsa_sendto(
         )
     };
     if ret == 0
-        && let Some(peer) = unsafe { sockaddr_ipv4(to, tolen) }
+        && let Some(peer) = peer
     {
-        let sent = if bytes_sent.is_null() {
-            unsafe { sum_wsabuf_len(buffers, buffer_count) }
+        let is_overlapped = !overlapped.is_null() || completion.is_some();
+        let sent = if is_overlapped || bytes_sent.is_null() {
+            planned_len
         } else {
             unsafe { *bytes_sent as usize }
         };
         if sent > 0 {
-            let sample = unsafe { first_wsabuf_head(buffers, buffer_count) };
-            record_udp(peer, sent, sample, true);
+            let sample_len = pre_sample_len.min(sent);
+            record_udp(peer, sent, &pre_sample[..sample_len], true);
         }
     }
     ret
@@ -339,14 +359,16 @@ unsafe extern "system" fn detour_wsa_recvfrom(
             completion,
         )
     };
+    let is_overlapped = !overlapped.is_null() || completion.is_some();
     if ret == 0
+        && !is_overlapped
         && !bytes_recvd.is_null()
         && !fromlen.is_null()
         && let Some(peer) = unsafe { sockaddr_ipv4(from.cast_const(), *fromlen) }
     {
         let recvd = unsafe { *bytes_recvd as usize };
         if recvd > 0 {
-            let sample = unsafe { first_wsabuf_head(buffers, buffer_count) };
+            let sample = unsafe { first_wsabuf_head(buffers, buffer_count, recvd) };
             record_udp(peer, recvd, sample, false);
         }
     }
@@ -382,12 +404,12 @@ unsafe fn slice_head<'a>(ptr: *const u8, len: usize) -> &'a [u8] {
     unsafe { std::slice::from_raw_parts(ptr, len.min(32)) }
 }
 
-unsafe fn first_wsabuf_head<'a>(buffers: *const WSABUF, count: u32) -> &'a [u8] {
-    if buffers.is_null() || count == 0 {
+unsafe fn first_wsabuf_head<'a>(buffers: *const WSABUF, count: u32, max_bytes: usize) -> &'a [u8] {
+    if buffers.is_null() || count == 0 || max_bytes == 0 {
         return &[];
     }
     let first = unsafe { &*buffers };
-    unsafe { slice_head(first.buf, first.len as usize) }
+    unsafe { slice_head(first.buf, (first.len as usize).min(max_bytes)) }
 }
 
 unsafe fn sockaddr_ipv4(addr: *const SOCKADDR, len: c_int) -> Option<SocketAddrV4> {

@@ -12,8 +12,8 @@ use netrunner_core::network::{Ipv4Cidr, TelemetryEvent, UdpTelemetry, rank_adapt
 use netrunner_core::pe::{PeLayout, find_import_iat_slots, parse_rtti_type_name};
 use netrunner_core::redstone::{CvarKind, UNPACK_PROBES, all_probe_anchors, should_mirror_log};
 use netrunner_core::scanner::{
-    decode_cvar_init_site, decode_log_v_from_wrapper, find_next_call_target, find_pattern,
-    parse_pattern, probe_anchors, shannon_entropy, validate_log_b_prologue,
+    decode_cvar_init_site, decode_log_v_from_wrapper, find_next_call_target, probe_anchors,
+    shannon_entropy, validate_log_b_prologue,
 };
 
 fn build_synthetic_pe(text: &[u8], rdata: &[u8]) -> Vec<u8> {
@@ -211,10 +211,6 @@ fn pe_parser_and_scanner_detect_unpacked_redstone_surfaces() {
         find_anchor("MR2/LegacyLog").xrefs[0].instruction_rva,
         text_rva + 0x70
     );
-
-    let pattern = parse_pattern("48 8D 0D ?? ?? ?? ?? 90").expect("valid pattern");
-    let pattern_hits = find_pattern(&unpacked_text, &pattern);
-    assert_eq!(pattern_hits, vec![0x10, 0x40, 0x70]);
 }
 
 #[test]
@@ -269,6 +265,10 @@ fn decoders_resolve_saber_cvar_rtti_and_logger_wrapper() {
     assert_eq!(
         find_next_call_target(&text, text_rva, call_site_rva, 16),
         Some((call_site_rva, wrapper_rva))
+    );
+    assert_eq!(
+        find_next_call_target(&[0xE8, 0, 0, 0], text_rva, text_rva, 16),
+        None
     );
     assert_eq!(
         decode_log_v_from_wrapper(&text, text_rva, wrapper_rva),
@@ -380,6 +380,16 @@ fn network_ranking_udp_telemetry_and_iat_parsing_work_end_to_end() {
         }
     }
     assert!(storm_seen, "expected packet storm detection above 250 pps");
+
+    // Filling past MAX_TRACKED_PEERS evicts the least-recently-active peer instead of dropping new ones
+    for i in 1..=40u8 {
+        let p = SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, i), 48_880);
+        let evs = telemetry.record_send(p, 32, &[i], 20_000 + u64::from(i) * 10);
+        assert!(evs.contains(&TelemetryEvent::NewPeer {
+            peer: p,
+            direction: "tx"
+        }));
+    }
 
     // 3. Synthetic PE32+ import directory parsing (named + ordinal IAT slots)
     let mut pe = build_synthetic_pe(&[0x90; 16], &[0; 16]);

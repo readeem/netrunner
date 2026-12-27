@@ -56,8 +56,16 @@ struct ManagedCvar {
     value: CvarValue,
 }
 
+struct PendingCvar {
+    name: String,
+    obj_off: usize,
+    value: CvarValue,
+}
+
 static GLOBAL_LOG: OnceLock<Mutex<Logger>> = OnceLock::new();
+static HOST_IMAGE_BOUNDS: OnceLock<(usize, usize)> = OnceLock::new();
 static APPLIED_CVARS: OnceLock<Mutex<Vec<ManagedCvar>>> = OnceLock::new();
+static PENDING_CVARS: OnceLock<Mutex<Vec<PendingCvar>>> = OnceLock::new();
 static LOG_HOOK: OnceLock<InstalledHook> = OnceLock::new();
 static LOG_B_HOOK: OnceLock<InstalledHook> = OnceLock::new();
 static ORIG_LOG_V: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
@@ -107,7 +115,12 @@ pub fn run(self_module: HMODULE) {
         log_line(&format!("cvar.configured: {name} = {value}"));
     }
 
-    if config.probe_redstone_surfaces || config.apply_cvar_overrides || config.mirror_game_logs {
+    if config.probe_redstone_surfaces
+        || config.apply_cvar_overrides
+        || config.mirror_game_logs
+        || config.prefer_virtual_lan
+        || config.log_udp_telemetry
+    {
         inspect_and_instrument_host(&config);
     }
 
@@ -146,6 +159,7 @@ fn inspect_and_instrument_host(config: &Config) {
     };
 
     let image_len = usize::try_from(layout.image_size).unwrap_or(0);
+    let _ = HOST_IMAGE_BOUNDS.set((host_base as usize, image_len));
     let image = unsafe { std::slice::from_raw_parts(host_base.cast::<u8>(), image_len) };
     let (Some(text), Some(rdata)) = (text_sec.mapped_bytes(image), rdata_sec.mapped_bytes(image))
     else {
@@ -173,51 +187,55 @@ fn inspect_and_instrument_host(config: &Config) {
         return;
     }
 
-    // Build combined anchor list covering priority cvars, diagnostics, and any user-configured cvars.
-    let mut anchors: Vec<(&str, bool)> = all_probe_anchors();
-    for name in config.cvars.keys() {
-        if !anchors.iter().any(|(a, _)| *a == name.as_str()) {
-            anchors.push((name.as_str(), true));
+    if config.probe_redstone_surfaces || config.apply_cvar_overrides || config.mirror_game_logs {
+        // Build combined anchor list covering priority cvars, diagnostics, and any user-configured cvars.
+        let mut anchors: Vec<(&str, bool)> = all_probe_anchors();
+        for name in config.cvars.keys() {
+            if !anchors.iter().any(|(a, _)| *a == name.as_str()) {
+                anchors.push((name.as_str(), true));
+            }
         }
-    }
 
-    let results = probe_anchors(
-        text,
-        text_sec.virtual_address,
-        rdata,
-        rdata_sec.virtual_address,
-        &anchors,
-    );
-
-    let rdata_hits = results.iter().filter(|r| !r.string_rvas.is_empty()).count();
-    let xref_hits = results.iter().filter(|r| !r.xrefs.is_empty()).count();
-    log_line(&format!(
-        "probe.summary: anchors={} rdata_found={} text_xrefs_found={}",
-        results.len(),
-        rdata_hits,
-        xref_hits
-    ));
-
-    if config.probe_redstone_surfaces {
-        log_probe_xrefs(&results);
-    }
-
-    process_cvars(
-        host_base.cast::<u8>(),
-        image,
-        text,
-        text_sec.virtual_address,
-        &results,
-        config,
-    );
-
-    if config.mirror_game_logs {
-        install_logger_hook(
-            host_base.cast::<u8>(),
+        let results = probe_anchors(
             text,
             text_sec.virtual_address,
-            &results,
+            rdata,
+            rdata_sec.virtual_address,
+            &anchors,
         );
+
+        let rdata_hits = results.iter().filter(|r| !r.string_rvas.is_empty()).count();
+        let xref_hits = results.iter().filter(|r| !r.xrefs.is_empty()).count();
+        log_line(&format!(
+            "probe.summary: anchors={} rdata_found={} text_xrefs_found={}",
+            results.len(),
+            rdata_hits,
+            xref_hits
+        ));
+
+        if config.probe_redstone_surfaces {
+            log_probe_xrefs(&results);
+        }
+
+        if config.probe_redstone_surfaces || config.apply_cvar_overrides {
+            process_cvars(
+                host_base.cast::<u8>(),
+                image,
+                text,
+                text_sec.virtual_address,
+                &results,
+                config,
+            );
+        }
+
+        if config.mirror_game_logs {
+            install_logger_hook(
+                host_base.cast::<u8>(),
+                text,
+                text_sec.virtual_address,
+                &results,
+            );
+        }
     }
 
     crate::net_hooks::install(host_base.cast::<u8>(), image, config);
@@ -293,10 +311,11 @@ fn process_cvars(
     let mut applied = 0usize;
 
     for probe in probes {
-        let Some(site) = probe.xrefs.first() else {
-            continue;
-        };
-        let Some(init) = decode_cvar_init_site(text, text_rva, site.instruction_rva) else {
+        let Some(init) = probe
+            .xrefs
+            .iter()
+            .find_map(|site| decode_cvar_init_site(text, text_rva, site.instruction_rva))
+        else {
             continue;
         };
         let obj_off = init.cvar_object_rva as usize;
@@ -304,29 +323,33 @@ fn process_cvars(
             continue;
         };
         let vtable_va = u64::from_le_bytes(obj_bytes[0..8].try_into().unwrap());
-        let Some(rtti) = parse_rtti_type_name(image, base_va, vtable_va) else {
-            log_line(&format!(
-                "warn: cvar {} at obj_rva=0x{:x} has unrecognized RTTI; skipping",
-                probe.anchor, init.cvar_object_rva
-            ));
-            continue;
-        };
-        let Some(kind) = CvarKind::from_rtti_name(&rtti) else {
-            log_line(&format!(
-                "info: cvar {} at obj_rva=0x{:x} has unsupported RTTI {rtti}; skipping",
-                probe.anchor, init.cvar_object_rva
-            ));
-            continue;
-        };
-
-        // Integrity check: verify the live apCFG_VAR object's embedded name matches the anchor.
-        if !verify_cvar_object_name(obj_bytes, &probe.anchor) {
-            log_line(&format!(
-                "warn: cvar {} at obj_rva=0x{:x} failed live name verification; skipping",
-                probe.anchor, init.cvar_object_rva
-            ));
+        let kind = parse_rtti_type_name(image, base_va, vtable_va)
+            .and_then(|rtti| CvarKind::from_rtti_name(&rtti));
+        let ready = kind.is_some() && verify_cvar_object_name(obj_bytes, &probe.anchor);
+        if !ready {
+            // CRT dynamic initializers may lag behind .text unpack on slower starts;
+            // defer configured overrides so `ensure_cvar_overrides` retries at bind/GetAdaptersInfo.
+            if config.apply_cvar_overrides
+                && let Some(override_val) = config.cvars.get(&probe.anchor)
+            {
+                let pending = PENDING_CVARS.get_or_init(|| Mutex::new(Vec::new()));
+                if let Ok(mut guard) = pending.lock() {
+                    guard.push(PendingCvar {
+                        name: probe.anchor.clone(),
+                        obj_off,
+                        value: override_val.clone(),
+                    });
+                }
+            }
+            if vtable_va != 0 {
+                log_line(&format!(
+                    "warn: cvar {} at obj_rva=0x{:x} failed live RTTI/name verification; deferring",
+                    probe.anchor, init.cvar_object_rva
+                ));
+            }
             continue;
         }
+        let kind = kind.unwrap();
 
         discovered += 1;
         let obj_ptr = unsafe { host_base.add(obj_off) };
@@ -368,6 +391,50 @@ fn process_cvars(
 /// Re-verifies all configured Redstone cvar overrides right before networking begins,
 /// re-applying any values that the game's startup `game.cfg` or reset pass overwrote.
 pub(crate) fn ensure_cvar_overrides(trigger: &str) {
+    // Finish any CVar overrides whose CRT constructors had not completed during early attach.
+    if let (Some(pending_lock), Some(&(base_addr, image_len))) =
+        (PENDING_CVARS.get(), HOST_IMAGE_BOUNDS.get())
+        && let Ok(mut pending) = pending_lock.lock()
+        && !pending.is_empty()
+    {
+        let host_base = base_addr as *mut u8;
+        let base_va = base_addr as u64;
+        let image = unsafe { std::slice::from_raw_parts(host_base.cast_const(), image_len) };
+        let mut remaining = Vec::new();
+        for entry in pending.drain(..) {
+            let resolved = image
+                .get(entry.obj_off..entry.obj_off + 0x40)
+                .and_then(|b| {
+                    let vtable_va = u64::from_le_bytes(b[0..8].try_into().unwrap());
+                    let kind = parse_rtti_type_name(image, base_va, vtable_va)
+                        .and_then(|rtti| CvarKind::from_rtti_name(&rtti))?;
+                    verify_cvar_object_name(b, &entry.name).then_some(kind)
+                });
+            if let Some(kind) = resolved {
+                let obj_ptr = unsafe { host_base.add(entry.obj_off) };
+                let stock_desc = read_cvar_display(obj_ptr, kind);
+                if apply_cvar_value(obj_ptr, &entry.name, kind, &stock_desc, &entry.value) {
+                    log_line(&format!(
+                        "cvar.deferred_applied: trigger={trigger} name={} -> {}",
+                        entry.name, entry.value
+                    ));
+                    let list = APPLIED_CVARS.get_or_init(|| Mutex::new(Vec::new()));
+                    if let Ok(mut guard) = list.lock() {
+                        guard.push(ManagedCvar {
+                            name: entry.name,
+                            obj_ptr: obj_ptr as usize,
+                            kind,
+                            value: entry.value,
+                        });
+                    }
+                }
+            } else {
+                remaining.push(entry);
+            }
+        }
+        *pending = remaining;
+    }
+
     let Some(list) = APPLIED_CVARS.get() else {
         return;
     };
@@ -502,6 +569,12 @@ fn apply_cvar_value(
                 log_line(&format!("cvar.applied: {name} (f32) {stock_desc} -> {f}"));
                 true
             }
+            (CvarKind::String, _) => {
+                log_line(&format!(
+                    "info: cvar {name} is a string cvar (stock={stock_desc}); runtime string overrides are not supported; skipping"
+                ));
+                false
+            }
             _ => {
                 log_line(&format!(
                     "warn: cvar {name} expects {} (stock={stock_desc}), config has {value}; skipping",
@@ -533,8 +606,10 @@ fn install_logger_hook(host_base: *mut u8, text: &[u8], text_rva: u32, probes: &
             continue;
         };
         for site in &probe.xrefs {
+            // Start after the 7-byte LEA instruction so a 0xE8 byte in its displacement is never
+            // mistaken for a `call rel32`.
             let Some((_, call_target)) =
-                find_next_call_target(text, text_rva, site.instruction_rva, 32)
+                find_next_call_target(text, text_rva, site.instruction_rva.wrapping_add(7), 32)
             else {
                 continue;
             };
@@ -554,11 +629,9 @@ fn install_logger_hook(host_base: *mut u8, text: &[u8], text_rva: u32, probes: &
     if let Some((log_v_rva, stolen_len)) = log_v_target {
         let target_ptr = unsafe { host_base.add(log_v_rva as usize) };
         let detour_ptr = (detour_log_v as *const ()).cast::<u8>();
-        if let Some(hook) = unsafe { InlineHook::install(target_ptr, detour_ptr, stolen_len) } {
-            ORIG_LOG_V.store(
-                hook.trampoline().cast_mut().cast::<c_void>(),
-                Ordering::Release,
-            );
+        if let Some(hook) =
+            unsafe { InlineHook::install(target_ptr, detour_ptr, stolen_len, &ORIG_LOG_V) }
+        {
             let _ = LOG_HOOK.set(InstalledHook(hook));
             log_line(&format!(
                 "hook.installed: game log_v rva=0x{log_v_rva:x} stolen={stolen_len}"
@@ -575,11 +648,9 @@ fn install_logger_hook(host_base: *mut u8, text: &[u8], text_rva: u32, probes: &
     if let Some((binary_log_rva, stolen_len)) = binary_log_target {
         let target_ptr = unsafe { host_base.add(binary_log_rva as usize) };
         let detour_ptr = (detour_log_b as *const ()).cast::<u8>();
-        if let Some(hook) = unsafe { InlineHook::install(target_ptr, detour_ptr, stolen_len) } {
-            ORIG_LOG_B.store(
-                hook.trampoline().cast_mut().cast::<c_void>(),
-                Ordering::Release,
-            );
+        if let Some(hook) =
+            unsafe { InlineHook::install(target_ptr, detour_ptr, stolen_len, &ORIG_LOG_B) }
+        {
             let _ = LOG_B_HOOK.set(InstalledHook(hook));
             log_line(&format!(
                 "hook.installed: game log_b rva=0x{binary_log_rva:x} stolen={stolen_len}"

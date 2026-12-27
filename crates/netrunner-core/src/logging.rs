@@ -86,11 +86,6 @@ impl<W: Write> BoundedLogger<W> {
     }
 
     #[must_use]
-    pub const fn bytes_written(&self) -> usize {
-        self.bytes_written
-    }
-
-    #[must_use]
     pub const fn is_capped(&self) -> bool {
         self.capped
     }

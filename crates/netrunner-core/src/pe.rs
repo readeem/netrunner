@@ -128,19 +128,10 @@ impl Section {
         let end = start.checked_add(len)?.min(image.len());
         image.get(start..end)
     }
-
-    /// Returns the slice for this section from an unmapped on-disk PE file.
-    #[must_use]
-    pub fn raw_bytes<'a>(&self, file: &'a [u8]) -> Option<&'a [u8]> {
-        let start = usize::try_from(self.raw_offset).ok()?;
-        let len = usize::try_from(self.raw_size).ok()?;
-        let end = start.checked_add(len)?;
-        file.get(start..end)
-    }
 }
 
-/// Locates the IAT thunk table RVA range (`first_thunk_rva`, slot count) for an imported DLL
-/// inside a memory-mapped PE32+ image. Matching DLL names is case-insensitive.
+/// Locates all IAT thunk slots for an imported DLL across matching `IMAGE_IMPORT_DESCRIPTOR`
+/// entries inside a memory-mapped PE32+ image. Matching DLL names is case-insensitive.
 #[must_use]
 pub fn find_import_iat_slots(image: &[u8], dll_name: &str) -> Option<Vec<(Option<String>, u32)>> {
     if read_u16(image, 0).ok()? != DOS_MAGIC {
@@ -160,17 +151,17 @@ pub fn find_import_iat_slots(image: &[u8], dll_name: &str) -> Option<Vec<(Option
         return None;
     }
 
+    let mut slots = Vec::new();
     let mut desc_off = import_rva;
     loop {
         let orig_first_thunk = read_u32(image, desc_off).ok()?;
         let name_rva = read_u32(image, desc_off.checked_add(12)?).ok()?;
         let first_thunk = read_u32(image, desc_off.checked_add(16)?).ok()?;
         if orig_first_thunk == 0 && name_rva == 0 && first_thunk == 0 {
-            return None;
+            break;
         }
         let dll = read_cstr(image, usize::try_from(name_rva).ok()?)?;
         if dll.eq_ignore_ascii_case(dll_name) {
-            let mut slots = Vec::new();
             let lookup_base = if orig_first_thunk != 0 {
                 orig_first_thunk
             } else {
@@ -193,10 +184,10 @@ pub fn find_import_iat_slots(image: &[u8], dll_name: &str) -> Option<Vec<(Option
                 slots.push((name, thunk_rva));
                 idx = idx.checked_add(1)?;
             }
-            return Some(slots);
         }
         desc_off = desc_off.checked_add(20)?;
     }
+    (!slots.is_empty()).then_some(slots)
 }
 
 fn read_cstr(bytes: &[u8], offset: usize) -> Option<String> {

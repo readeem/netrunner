@@ -24,6 +24,7 @@
 
 # Local runtime logs and user config overrides
 *.log
+netrunner.toml
 netrunner.local.toml
 
 # Editor / OS

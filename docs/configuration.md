@@ -22,7 +22,7 @@ Any invalid or oversized (`> 64 KiB`) `netrunner.toml` fails open: `netrunner` l
 
 ## `[cvars]` Section
 
-Any key starting with `Redstone` (matching `Redstone<Group>.<Name>`) can be overridden under `[cvars]`. Entries merge on top of the built-in defaults:
+Any scalar (`bool`, `i32`, `f32`) key starting with `Redstone` (matching `Redstone<Group>.<Name>`) can be overridden under `[cvars]` (runtime string CVar overrides are not supported and are skipped with an info log). Entries merge on top of the built-in defaults:
 
 ```toml
 [cvars]
@@ -47,7 +47,7 @@ Any key starting with `Redstone` (matching `Redstone<Group>.<Name>`) can be over
 
 ## Reading `netrunner.log`
 
-Log writes are buffered in memory (16 KiB buffer), flushed at most once every 15 seconds while active (plus once after startup and on process exit), deduplicate consecutive identical lines, and stop writing cleanly once `max_log_bytes` (default 2 MiB) is reached for the session. Set `max_log_bytes = 0` to run with zero log disk writes.
+Log writes are buffered in memory (16 KiB buffer), flushed at most once every 15 seconds while active (plus once after startup and on process exit), deduplicate consecutive identical lines, and stop writing cleanly once `max_log_bytes` (default 2 MiB) is reached for the session. Set `max_log_bytes = 0` to run with zero log disk writes. Note that `netrunner.log` records local/peer IP addresses and game paths, so redact them before sharing logs publicly.
 
 Key log lines to confirm a healthy install:
 
