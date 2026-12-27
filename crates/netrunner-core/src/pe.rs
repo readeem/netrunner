@@ -1,0 +1,150 @@
+use std::fmt;
+
+const DOS_MAGIC: u16 = 0x5A4D;
+const PE_SIGNATURE: u32 = 0x0000_4550;
+const PE32_PLUS_MAGIC: u16 = 0x020B;
+const MACHINE_AMD64: u16 = 0x8664;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Section {
+    pub name: String,
+    pub virtual_address: u32,
+    pub virtual_size: u32,
+    pub raw_offset: u32,
+    pub raw_size: u32,
+    pub characteristics: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PeLayout {
+    pub image_size: u32,
+    pub entry_point_rva: u32,
+    pub sections: Vec<Section>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PeError {
+    Truncated,
+    InvalidDosHeader,
+    InvalidPeSignature,
+    UnsupportedArchitecture(u16),
+    UnsupportedOptionalHeader(u16),
+}
+
+impl fmt::Display for PeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Truncated => write!(f, "PE header is truncated"),
+            Self::InvalidDosHeader => write!(f, "missing MZ DOS header"),
+            Self::InvalidPeSignature => write!(f, "missing PE signature"),
+            Self::UnsupportedArchitecture(machine) => {
+                write!(
+                    f,
+                    "unsupported PE machine 0x{machine:04x} (expected x86-64)"
+                )
+            }
+            Self::UnsupportedOptionalHeader(magic) => {
+                write!(
+                    f,
+                    "unsupported optional header magic 0x{magic:04x} (expected PE32+)"
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for PeError {}
+
+impl PeLayout {
+    /// Parses PE32+ x86-64 headers from either an on-disk PE file or a memory-mapped module image.
+    ///
+    /// # Errors
+    /// Returns [`PeError`] if headers are truncated, malformed, or not x86-64 PE32+.
+    pub fn parse(bytes: &[u8]) -> Result<Self, PeError> {
+        if read_u16(bytes, 0)? != DOS_MAGIC {
+            return Err(PeError::InvalidDosHeader);
+        }
+        let pe_off = usize::try_from(read_u32(bytes, 0x3C)?).map_err(|_| PeError::Truncated)?;
+        if read_u32(bytes, pe_off)? != PE_SIGNATURE {
+            return Err(PeError::InvalidPeSignature);
+        }
+
+        let coff_off = pe_off.checked_add(4).ok_or(PeError::Truncated)?;
+        let machine = read_u16(bytes, coff_off)?;
+        if machine != MACHINE_AMD64 {
+            return Err(PeError::UnsupportedArchitecture(machine));
+        }
+        let section_count = usize::from(read_u16(bytes, coff_off + 2)?);
+        let optional_size = usize::from(read_u16(bytes, coff_off + 16)?);
+
+        let opt_off = coff_off.checked_add(20).ok_or(PeError::Truncated)?;
+        let magic = read_u16(bytes, opt_off)?;
+        if magic != PE32_PLUS_MAGIC {
+            return Err(PeError::UnsupportedOptionalHeader(magic));
+        }
+        let entry_point_rva = read_u32(bytes, opt_off + 16)?;
+        let image_size = read_u32(bytes, opt_off + 56)?;
+
+        let sec_table_off = opt_off
+            .checked_add(optional_size)
+            .ok_or(PeError::Truncated)?;
+        let mut sections = Vec::with_capacity(section_count);
+        for index in 0..section_count {
+            let off = sec_table_off
+                .checked_add(index * 40)
+                .ok_or(PeError::Truncated)?;
+            let name_bytes = bytes.get(off..off + 8).ok_or(PeError::Truncated)?;
+            let name_len = name_bytes.iter().position(|&b| b == 0).unwrap_or(8);
+            let name = String::from_utf8_lossy(&name_bytes[..name_len]).into_owned();
+            sections.push(Section {
+                name,
+                virtual_size: read_u32(bytes, off + 8)?,
+                virtual_address: read_u32(bytes, off + 12)?,
+                raw_size: read_u32(bytes, off + 16)?,
+                raw_offset: read_u32(bytes, off + 20)?,
+                characteristics: read_u32(bytes, off + 36)?,
+            });
+        }
+
+        Ok(Self {
+            image_size,
+            entry_point_rva,
+            sections,
+        })
+    }
+
+    #[must_use]
+    pub fn section(&self, name: &str) -> Option<&Section> {
+        self.sections.iter().find(|sec| sec.name == name)
+    }
+}
+
+impl Section {
+    /// Returns the slice for this section from a memory-mapped module image.
+    #[must_use]
+    pub fn mapped_bytes<'a>(&self, image: &'a [u8]) -> Option<&'a [u8]> {
+        let start = usize::try_from(self.virtual_address).ok()?;
+        let len = usize::try_from(self.virtual_size.max(self.raw_size)).ok()?;
+        let end = start.checked_add(len)?.min(image.len());
+        image.get(start..end)
+    }
+
+    /// Returns the slice for this section from an unmapped on-disk PE file.
+    #[must_use]
+    pub fn raw_bytes<'a>(&self, file: &'a [u8]) -> Option<&'a [u8]> {
+        let start = usize::try_from(self.raw_offset).ok()?;
+        let len = usize::try_from(self.raw_size).ok()?;
+        let end = start.checked_add(len)?;
+        file.get(start..end)
+    }
+}
+
+fn read_u16(bytes: &[u8], offset: usize) -> Result<u16, PeError> {
+    let slice = bytes.get(offset..offset + 2).ok_or(PeError::Truncated)?;
+    Ok(u16::from_le_bytes([slice[0], slice[1]]))
+}
+
+fn read_u32(bytes: &[u8], offset: usize) -> Result<u32, PeError> {
+    let slice = bytes.get(offset..offset + 4).ok_or(PeError::Truncated)?;
+    Ok(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+}
