@@ -196,7 +196,7 @@ Common header shared by all `apCFG_VAR_BASE` instances (used as a live integrity
 
 #### Verified Stock Defaults for Priority `Redstone*` CVars
 
-All 25 resolved directly from live `.data` objects on build `1.907887.SNOW_DLC_19`:
+44 CVars resolved directly from live `.data` objects on build `1.907887.SNOW_DLC_19` (all scalar reads in `.text` dereference `+0x28`, while startup config/reset passes can overwrite `+0x28` from `+0x2c` after early attach, so overrides write both `+0x28`/`+0x2c` and re-verify on `bind`/`GetAdaptersInfo`):
 
 | CVar | Type | Object RVA | Stock Default | Notes |
 |---|---|---|---|---|
@@ -208,42 +208,65 @@ All 25 resolved directly from live `.data` objects on build `1.907887.SNOW_DLC_1
 | `RedstoneChannelManager.HeartbeatSendTimeout` | `i32` | `0x2aa91b0` | `100` | Milliseconds |
 | `RedstoneChannelManager.ConnectAttempts` | `i32` | `0x2aa8f60` | `3` | Retry count |
 | `RedstoneChannelManager.ReconnectAttempts` | `i32` | `0x2aa9568` | `4` | Retry count |
+| `RedstoneChannelManager.SecureConnectAttempts` | `i32` | `0x2ab2328` | `1` | Retry count |
+| `RedstoneChannelManager.MaxChannelCount` | `i32` | `0x2aa93e0` | `8` | Channels per session |
+| `RedstoneChannelManager.BandwidthInterval` | `i32` | `0x2ab21a0` | `2000` | Milliseconds |
 | `RedstoneChannelManager.CongestionPingMs` | `i32` | `0x2ab2168` | `400` | Milliseconds |
+| `RedstoneChannelManager.CongestionPacketRate` | `i32` | `0x2ab2508` | `11` | Packets |
+| `RedstoneChannelManager.LossDetectionWindowSize` | `i32` | `0x2aa8ef0` | `30` | Packets |
+| `RedstoneChannelManager.StreamRttAverageGainFraction` | `f32` | `0x2aa9340` | `0.125` | EWMA gain |
+| `RedstoneDeliveryChannel.ConnectRequestCount` | `i32` | `0x2aa92c8` | `3` | Request count |
+| `RedstoneDeliveryChannel.ConnectRequestIntervalMs` | `i32` | `0x2aa8d70` | `3000` | Milliseconds |
 | `RedstoneDeliveryChannel.ConnectRequestTimeoutMs` | `i32` | `0x2ab2048` | `16000` | Milliseconds |
 | `RedstoneDeliveryChannel.EstablishTimeoutMs` | `i32` | `0x2ab2080` | `16000` | Milliseconds |
 | `RedstoneDeliveryConnection.RetainLostPacketsMs` | `i32` | `0x2aa9378` | `5000` | Milliseconds (5 s lost-packet buffer) |
 | `RedstoneDeliveryConnection.TimeoutMinMs` | `i32` | `0x2aa90b8` | `150` | Milliseconds (RTO floor; do NOT raise to seconds) |
 | `RedstoneDeliveryConnection.TimeoutMinToleranceMs` | `i32` | `0x2aa9300` | `80` | Milliseconds |
 | `RedstoneDeliveryConnection.TimeoutDeviations` | `i32` | `0x2ab21d8` | `10` | RTT variance multiplier |
+| `RedstoneDeliveryConnection.InitialLatencyVarianceMs` | `i32` | `0x2ab24d0` | `0` | Milliseconds |
+| `RedstoneDeliveryConnection.LatencyVarianceGain` | `f32` | `0x2ab2540` | `0.25` | EWMA gain |
+| `RedstoneDeliveryConnection.MaxPacketsToSendPerFrame` | `i32` | `0x2ab2390` | `32` | **Critical:** at ~155 FPS, `32/frame` allows `~5000 pkt/s` runaway floods |
+| `RedstoneDeliveryConnection.PacketSkippedOutoforderThreshold` | `i32` | `0x2aa9488` | `10` | Out-of-order packets |
+| `RedstoneDeliveryConnection.DiscardAncientReplySeqThreshold` | `i32` | `0x2ab1fd8` | `3` | Sequence threshold |
+| `RedstoneDeliveryConnection.SeqAdvanceRate` | `i32` | `0x2aa9178` | `20` | Sequence rate |
 | `RedstoneGlobals.DebugDisableTimeout` | `bool` | `0x2aa9018` | `false` | Debug timeout bypass |
+| `RedstoneGlobals.DesiredPacketRate` | `i32` | `0x2aa9218` | `180` | Target rate |
 | `RedstoneGlobals.EnableIceKeepAlives` | `bool` | `0x2aa93b0` | `true` | Already enabled by default |
 | `RedstoneGlobals.EnableAutoPortForwarding` | `bool` | `0x2aa91e8` | `false` | UPnP/NAT-PMP disabled by default |
 | `RedstoneGlobals.IceConnectionTimeoutMs` | `i32` | `0x2aa8158` | `180000` | Milliseconds (3 minutes; already generous) |
 | `RedstoneGlobals.PacketPayloadSize` | `i32` | `0x2ab22f0` | `1264` | Bytes; **84 B over Hysteria2 ~1180 B QUIC datagram cap** |
+| `RedstoneGlobals.PacketMaxLabelsSize` | `i32` | `0x2aa8f28` | `64000` | Bytes |
 | `RedstoneGlobals.StunServerUri` | `string` | `0x2aa90f0` | `"ipv4://stun.hydrapi.net:3478"` | Saber Hydra STUN endpoint |
 | `RedstoneEndpoints.StunDisableNonRelayed` | `bool` | `0x2aa8ec0` | `false` | Direct ICE candidate toggle |
 | `RedstoneEndpoints.StunDisableSemiRelay` | `bool` | `0x2ab2360` | `false` | Semi-relay toggle |
 | `RedstoneEndpoints.StunDisableFullRelay` | `bool` | `0x2aa8e10` | `false` | Full-relay toggle |
+| `RedstoneReliableQueue.HighPriorityEstimateBandwidth` | `i32` | `0x2ab2438` | `1024` | Bandwidth estimate |
+| `RedstoneReliableQueue.LowPriorityEstimateBandwidth` | `i32` | `0x2aa9290` | `0` | Bandwidth estimate |
 | `RedstoneSanitizing.DisconnectClientDataErrorCount` | `i32` | `0x2aa94f8` | `100` | Error threshold before kicking peer |
+| `Hydra5.EnableVerboseLogging` | `bool` | `0x2b23808` | `false` | Hydra backend verbosity |
 
-Key insight from live defaults: `RedstoneGlobals.PacketPayloadSize = 1264` directly explains why QUIC-based UDP proxies (like Hysteria2 at ~1180 B payload cap) fragment full-size SnowRunner UDP packets and drop peers under multi-peer load. Lowering `PacketPayloadSize` to `1100` eliminates proxy-layer fragmentation completely.
+### Live 3-Player Root-Cause Capture ("2nd Friend Joins, 1st Friend Kicked")
+
+Captured across all three peers simultaneously via `WS2_32` UDP telemetry:
+
+- During normal 2-player play, Host <-> Player 1 exchanged ~11-15 pkt/s steadily for 11+ minutes.
+- The exact second Player 2 completed ICE handshake, **Host TX exploded from 15 pkt/s to 5,059 pkt/s**, blasting ~162,766 tiny ~82-byte packets over 45 seconds directly into **Player 1** (Player 1 RX hit 5,016 pkt/s, ~134,940 tiny packets), while Player 2 downloaded a normal 4 MB world state (~3,500 packets).
+- As soon as Player 1 was kicked (~45 s later), Host TX immediately dropped back to 14 pkt/s while Player 2 stayed connected.
+- The peak storm rate (`~5,059 pkt/s`) matches `RedstoneDeliveryConnection.MaxPacketsToSendPerFrame (32) * host FPS (~158 FPS)` to the packet, directly explaining why community FPS-cap and Host Alt-Tab workarounds reduced kicks.
+- Lowering `MaxPacketsToSendPerFrame` (`32 -> 4`), lowering `PacketPayloadSize` (`1264 -> 1100`), and re-applying CVar overrides on `bind`/`GetAdaptersInfo` (since early startup resets `+0x28` after `+500ms`) directly target both the packet storm and proxy fragmentation.
 
 ### Internal Logging Subsystem
 
-Every Saber `LOG(...)` macro site (such as `Session DisconnectPeer() called`, `OnNodeDisconnected:`, `NatInfo:`, `MR2/LegacyLog`) compiles to two paired call sites:
+Every Saber `LOG(...)` macro site (such as `Session DisconnectPeer() called`, `OnNodeDisconnected:`, `NatInfo:`, `MR2/LegacyLog`) checks `is_binary_logger_enabled()` (RVA `0x177e090` in this build) to pick between two sinks:
 
-1. **Primary printf logger wrapper (`log_printf`, RVA `0x177ead0` in this build):**
-   - Win64 ABI: `log_printf(void* ctx /*rcx=0*/, u32 level /*edx*/, const char* category /*r8*/, const char* tag /*r9*/, const char* fmt /*[rsp+0x20]*/, ...)`.
-   - Observed categories in `.rdata`: `"MR2/LegacyLog"`, `"network/mesh_host"`, etc.
-   - `log_printf` is a 44-byte wrapper that packs `va_list` onto the stack and calls **`log_v` (RVA `0x177eb10`)**:
-     ```c
-     void log_v(void* ctx, u32 level, const char* category, const char* tag, const char* fmt, va_list* args);
-     ```
-   - `log_v` starts with a clean 16-byte non-RIP-relative prologue (`48 89 5c 24 08 48 89 6c 24 10 48 89 74 24 18 57`), allowing direct 14-byte `FF 25` inline hooking resolved dynamically from any `Session DisconnectPeer()` / `MR2/LegacyLog` / `NatInfo:` xref.
-   - Note: `args` is a pointer to `va_list` (`*va_ptr` is passed by value to `_vsnprintf`, leaving `*va_ptr` intact for the original trampoline).
-2. **Secondary structured logger (`log_b`, RVA `0x177bed0` in this build):**
-   - Paired behind a per-site or global severity gate (`mov eax, [global_level]; cmp eax, 2`) right after the `log_printf` branch.
-   - Open follow-up for live co-op testing: confirm during an active co-op session whether release builds gate `log_printf` at the call site (and if so, map and lift the global log-level threshold or also hook `log_b`).
+1. **Legacy printf logger (`log_printf` `0x177ead0` -> `log_v` `0x177eb10`):**
+   - Win64 ABI: `log_v(void* ctx, u32 level, const char* category, const char* tag, const char* fmt, va_list* args)`.
+   - Clean 16-byte non-RIP-relative prologue (`48 89 5c 24 08 48 89 6c 24 10 48 89 74 24 18 57`).
+   - Skipped in release builds when `0x177e090` returns `true`.
+2. **Active release binary logger (`log_b`, RVA `0x177bed0` in this build):**
+   - Called live on every release `LOG(...)` statement with Win64 ABI: `log_b(void* logger, u32 level, const char* category, const char* tag, const char* fmt, void* out_record)`.
+   - Clean 15-byte non-RIP-relative prologue (`48 89 5c 24 08 48 89 74 24 18 57 48 83 ec 20`), dynamically resolved from `Session DisconnectPeer() called` / `MR2/LegacyLog` xrefs.
+   - Observed severity levels: `L3` = Info, `L4` = Warning, `L5` = Error. Filtering mirrors all networking/Redstone/matchmaking/PROS/EOS/Hydra categories at any level, plus `L4+` from other subsystems.
 
 ### Verified Network Import Surface (`IPHLPAPI` / `WS2_32`)
 
