@@ -1,6 +1,8 @@
 # Build outputs
 /target/
 /build/
+/dist/
+/.wine-test/
 *.dll
 *.exe
 *.pdb

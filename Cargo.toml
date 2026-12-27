@@ -1,0 +1,39 @@
+[workspace]
+members = [
+    "crates/netrunner-core",
+    "crates/netrunner-dll",
+    "crates/netrunner-test-host",
+]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+publish = false
+rust-version = "1.101.0"
+
+[workspace.dependencies]
+netrunner-core = { path = "crates/netrunner-core" }
+serde = { version = "1", features = ["derive"] }
+toml = "1"
+windows-sys = "0.101"
+
+[workspace.lints.rust]
+future_incompatible = { level = "deny", priority = -1 }
+nonstandard_style = { level = "deny", priority = -1 }
+rust_2018_idioms = { level = "deny", priority = -1 }
+unexpected_cfgs = "deny"
+unused = { level = "deny", priority = -1 }
+
+[workspace.lints.clippy]
+all = { level = "deny", priority = -1 }
+pedantic = { level = "deny", priority = -1 }
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"
+
+[profile.release]
+lto = "thin"
+opt-level = "s"
+panic = "abort"
+strip = "symbols"

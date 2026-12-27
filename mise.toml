@@ -1,0 +1,35 @@
+[settings]
+lockfile = true
+
+[tool_config]
+locked = true
+
+[tools]
+zig = "0.17.1"
+"github:rust-cross/cargo-zigbuild" = "0.25.1"
+"aqua:google/osv-scanner" = "2.8.1"
+
+[tools.rust]
+version = "1.101.0"
+components = "clippy,rustfmt"
+targets = "x86_64-pc-windows-gnu"
+
+[tasks.check]
+description = "The gate: format check, clippy, Windows cross-build, integration tests"
+run = "tools/check.sh"
+
+[tasks.fix]
+description = "Apply Rust formatting across the workspace"
+run = "cargo fmt --all"
+
+[tasks.build-dll]
+description = "Cross-compile Windows x64 version.dll into dist/"
+run = "tools/build-dll.sh"
+
+[tasks.e2e]
+description = "Run end-to-end integration tests (including Wine proxy DLL suite when wine is installed)"
+run = "tools/e2e.sh"
+
+[tasks.vulncheck]
+description = "Scan lockfiles for known vulnerabilities"
+run = "osv-scanner scan source --recursive ."
