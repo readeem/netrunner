@@ -1,0 +1,30 @@
+# Build outputs
+/target/
+/build/
+*.dll
+*.exe
+*.pdb
+*.lib
+*.exp
+*.obj
+*.o
+
+# Reverse-engineering dumps and databases (never commit game binaries or dumps)
+*.dmp
+*.bin
+*.i64
+*.idb
+*.bndb
+*.gpr
+*.rep/
+/dumps/
+/scratch/
+
+# Local runtime logs and user config overrides
+*.log
+netrunner.local.toml
+
+# Editor / OS
+.DS_Store
+.vscode/
+.idea/
