@@ -1,0 +1,34 @@
+# Optional configuration for netrunner.
+# Copy this file to `netrunner.toml` next to `version.dll` in SnowRunner/Sources/Bin/.
+# Every key is optional; omitted keys keep the built-in defaults shown below.
+
+enabled = true
+log_file = "netrunner.log"
+probe_redstone_surfaces = true
+apply_cvar_overrides = true
+mirror_game_logs = true
+mirror_all_categories = false
+log_udp_telemetry = true
+
+# Set to true only when every player in your session shares a virtual LAN
+# (such as Tailscale 100.64.0.0/10, WireGuard, or ZeroTier).
+prefer_virtual_lan = false
+preferred_cidrs = []
+
+# Max time (ms) to wait for SteamStub to finish unpacking .text on launch.
+unpack_timeout_ms = 15000
+
+[cvars]
+"RedstoneChannelManager.ConnectionDropReceiveTimeout" = 30000
+"RedstoneChannelManager.ConnectionDropMinActiveTime" = 30000
+"RedstoneChannelManager.DeathRecoveryTime" = 30000
+"RedstoneChannelManager.ConnectAttempts" = 6
+"RedstoneChannelManager.ReconnectAttempts" = 10
+"RedstoneDeliveryChannel.ConnectRequestTimeoutMs" = 30000
+"RedstoneDeliveryChannel.EstablishTimeoutMs" = 30000
+# Stock 32 allows ~5000 pkt/s join storms at high FPS; try 6 or 8 if 4-player driving feels stiff.
+"RedstoneDeliveryConnection.MaxPacketsToSendPerFrame" = 4
+"RedstoneDeliveryConnection.RetainLostPacketsMs" = 15000
+"RedstoneGlobals.EnableIceKeepAlives" = true
+# Stock 1264 exceeds ~1180 B QUIC/proxy datagram MTUs.
+"RedstoneGlobals.PacketPayloadSize" = 1100

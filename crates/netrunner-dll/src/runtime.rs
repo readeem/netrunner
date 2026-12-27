@@ -86,7 +86,7 @@ pub fn run(self_module: HMODULE) {
 
     if !config.enabled {
         log_line("netrunner: disabled by configuration; leaving game untouched");
-        log_line("netrunner: phase1 initialization complete");
+        log_line("netrunner: initialization complete");
         return;
     }
 
@@ -108,7 +108,7 @@ pub fn run(self_module: HMODULE) {
         inspect_and_instrument_host(&config);
     }
 
-    log_line("netrunner: phase1 initialization complete");
+    log_line("netrunner: initialization complete");
 }
 
 fn inspect_and_instrument_host(config: &Config) {

@@ -26,6 +26,10 @@ run = "cargo fmt --all"
 description = "Cross-compile Windows x64 version.dll into dist/"
 run = "tools/build-dll.sh"
 
+[tasks.release]
+description = "Build and package version.dll, release zip, and SHA256SUMS into dist/"
+run = "tools/package-release.sh"
+
 [tasks.e2e]
 description = "Run end-to-end integration tests (including Wine proxy DLL suite when wine is installed)"
 run = "tools/e2e.sh"

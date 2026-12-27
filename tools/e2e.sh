@@ -38,7 +38,7 @@ if command -v wine >/dev/null 2>&1; then
 
   # Case 1: Built-in defaults, VERSION.dll forwarding, live Redstone xref probe, and IAT hooks
   dir1="$(run_case default)"
-  grep -q "netrunner: phase1 initialization complete" "$dir1/netrunner.log"
+  grep -q "netrunner: initialization complete" "$dir1/netrunner.log"
   grep -q "cvar.configured: RedstoneGlobals.PacketPayloadSize = 1100" "$dir1/netrunner.log"
   grep -q "probe.xref: anchor=RedstoneGlobals.DebugDisableTimeout " "$dir1/netrunner.log"
   grep -q "probe.xref: anchor=RedstoneGlobals.PacketPayloadSize " "$dir1/netrunner.log"
@@ -58,7 +58,7 @@ if command -v wine >/dev/null 2>&1; then
 [cvars]
 "RedstoneGlobals.PacketPayloadSize" = 1024')"
   grep -q "cvar.configured: RedstoneGlobals.PacketPayloadSize = 1024" "$dir2/custom.log"
-  grep -q "netrunner: phase1 initialization complete" "$dir2/custom.log"
+  grep -q "netrunner: initialization complete" "$dir2/custom.log"
 
   # Case 3: Disabled via config still forwards VERSION.dll cleanly and skips probing
   dir3="$(run_case disabled 'enabled = false')"
@@ -68,7 +68,7 @@ if command -v wine >/dev/null 2>&1; then
   # Case 4: Malformed / unsafe config fails open with defaults and logs warning
   dir4="$(run_case invalid 'log_file = "../escape.log"')"
   grep -q "warn: invalid " "$dir4/netrunner.log"
-  grep -q "netrunner: phase1 initialization complete" "$dir4/netrunner.log"
+  grep -q "netrunner: initialization complete" "$dir4/netrunner.log"
 
   echo "==> Wine E2E suite passed (4/4 cases)"
 else

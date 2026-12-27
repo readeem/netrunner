@@ -73,6 +73,10 @@ fn encode_rip_lea_rcx(inst_rva: u32, target_rva: u32) -> [u8; 7] {
 
 #[test]
 fn config_merges_overrides_and_rejects_untrusted_inputs() {
+    let example = include_str!("../../../netrunner.example.toml");
+    let parsed_example = Config::parse(example).expect("netrunner.example.toml must parse cleanly");
+    assert_eq!(parsed_example, Config::default());
+
     let defaults = Config::default();
     assert!(defaults.enabled);
     assert_eq!(defaults.log_file, "netrunner.log");

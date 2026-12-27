@@ -2,7 +2,7 @@
 
 `netrunner` is a community bug-fix and networking mod for **SnowRunner** (Steam x64, Windows and Linux via Proton), built as a Rust `cdylib` (`version.dll` proxy). SnowRunner is a non-competitive PvE co-op game with no anti-cheat; this mod exists solely to fix years-long P2P co-op netcode defects (silent disconnects, multi-peer join kicks, proxy/VPN MTU sensitivity, and virtual LAN discovery) in private player-hosted sessions.
 
-Read `docs/research/` before designing hooks, touching Redstone cvars, or changing transport behaviour.
+Read `docs/` before designing hooks, touching Redstone cvars, or changing transport behaviour.
 
 ## What we never compromise on
 
@@ -23,12 +23,13 @@ Read `docs/research/` before designing hooks, touching Redstone cvars, or changi
 - `crates/netrunner-core`: pure, platform-independent config, PE header parsing, Redstone anchor catalog, and scanner logic (`#![forbid(unsafe_code)]`).
 - `crates/netrunner-dll`: Windows x64 `cdylib` adapter producing `version.dll` (Win32 export forwarding, deferred post-SteamStub initialization, runtime probing, and x64 inline detours).
 - `crates/netrunner-test-host`: Windows x64 test executable linking `version.dll` to exercise the built proxy DLL end-to-end under Wine.
-- `tools`: build, check, and end-to-end test scripts wired into `mise tasks`.
+- `docs`: Redstone netcode analysis and user configuration reference.
+- `tools`: build, check, release packaging, and end-to-end test scripts wired into `mise tasks`.
 
 ## Verifying
 
-Run `mise run check` before handoff (`mise tasks` lists narrower tasks including `build-dll`, `e2e`, `fix`, and `vulncheck`).
+Run `mise run check` before handoff (`mise tasks` lists narrower tasks including `build-dll`, `e2e`, `fix`, `release`, and `vulncheck`).
 
 ## Project status
 
-Phase 1 and Phase 3 (adapter prioritization + wire telemetry) are live and verified on SnowRunner: `version.dll` proxy, config/logging, post-SteamStub unpack detection, RTTI-verified `apCFG_VAR` Redstone CVar overrides, `log_v` inline detour, `IPHLPAPI!GetAdaptersInfo` virtual LAN/Tailnet reordering, and `WS2_32` UDP telemetry IAT hooks all attach cleanly. Next: live co-op session testing and Phase 2 root-cause patching if multi-peer join kicks persist.
+Verified end-to-end on live 3-player SnowRunner co-op (`v0.1.1`): `version.dll` proxy, post-SteamStub unpack detection, RTTI-verified `apCFG_VAR` overrides with `bind`/`GetAdaptersInfo` re-application, `MaxPacketsToSendPerFrame` (`32 -> 4`) join-storm cap, `PacketPayloadSize` (`1264 -> 1100`) proxy MTU cap, `log_v` + `log_b` engine log mirroring, `IPHLPAPI!GetAdaptersInfo` virtual LAN reordering, and `WS2_32` per-peer/storm UDP telemetry are live and verified.

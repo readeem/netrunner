@@ -11,6 +11,8 @@ version = "0.1.1"
 edition = "2024"
 publish = false
 rust-version = "1.101.0"
+description = "Multiplayer netcode stabilization and diagnostics mod for SnowRunner"
+repository = "https://github.com/readeem/netrunner"
 
 [workspace.dependencies]
 netrunner-core = { path = "crates/netrunner-core" }
