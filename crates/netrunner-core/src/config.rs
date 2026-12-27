@@ -263,6 +263,13 @@ fn default_cvar_overrides() -> BTreeMap<String, CvarValue> {
             "RedstoneDeliveryChannel.EstablishTimeoutMs".to_owned(),
             CvarValue::Int(30_000),
         ),
+        // Stock 32 pkts/frame allows ~5000 pkt/s runaway storms at ~155 FPS during 3-player joins.
+        // Capping to 4 pkts/frame (~600 pkt/s at 150 FPS) keeps JIP transfers fast while stopping
+        // the Host-to-Player-1 packet flood that kicks Player 1.
+        (
+            "RedstoneDeliveryConnection.MaxPacketsToSendPerFrame".to_owned(),
+            CvarValue::Int(4),
+        ),
         (
             "RedstoneDeliveryConnection.RetainLostPacketsMs".to_owned(),
             CvarValue::Int(15_000),

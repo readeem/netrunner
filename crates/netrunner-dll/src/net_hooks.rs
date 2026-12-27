@@ -13,7 +13,7 @@ use windows_sys::Win32::Networking::WinSock::{
 use windows_sys::Win32::System::IO::OVERLAPPED;
 
 use crate::iat::install_iat_hook;
-use crate::runtime::log_line;
+use crate::runtime::{ensure_cvar_overrides, log_line};
 
 const MAX_ADAPTERS: usize = 64;
 
@@ -137,6 +137,7 @@ unsafe extern "system" fn detour_get_adapters_info(
     adapter_info: *mut IP_ADAPTER_INFO,
     size_ptr: *mut u32,
 ) -> u32 {
+    ensure_cvar_overrides("GetAdaptersInfo");
     let orig_ptr = ORIG_GET_ADAPTERS_INFO.load(Ordering::Acquire);
     if orig_ptr.is_null() {
         return 1;
@@ -195,6 +196,7 @@ unsafe extern "system" fn detour_get_adapters_info(
 }
 
 unsafe extern "system" fn detour_bind(s: SOCKET, name: *const SOCKADDR, namelen: c_int) -> c_int {
+    ensure_cvar_overrides("bind");
     let orig_ptr = ORIG_BIND.load(Ordering::Acquire);
     if orig_ptr.is_null() {
         return -1;
@@ -230,7 +232,8 @@ unsafe extern "system" fn detour_sendto(
         && let Some(peer) = unsafe { sockaddr_ipv4(to, tolen) }
         && let Ok(bytes) = usize::try_from(ret)
     {
-        record_udp(peer, bytes, true);
+        let sample = unsafe { slice_head(buf, bytes) };
+        record_udp(peer, bytes, sample, true);
     }
     ret
 }
@@ -254,7 +257,8 @@ unsafe extern "system" fn detour_recvfrom(
         && let Some(peer) = unsafe { sockaddr_ipv4(from.cast_const(), *fromlen) }
         && let Ok(bytes) = usize::try_from(ret)
     {
-        record_udp(peer, bytes, false);
+        let sample = unsafe { slice_head(buf.cast_const(), bytes) };
+        record_udp(peer, bytes, sample, false);
     }
     ret
 }
@@ -298,7 +302,8 @@ unsafe extern "system" fn detour_wsa_sendto(
             unsafe { *bytes_sent as usize }
         };
         if sent > 0 {
-            record_udp(peer, sent, true);
+            let sample = unsafe { first_wsabuf_head(buffers, buffer_count) };
+            record_udp(peer, sent, sample, true);
         }
     }
     ret
@@ -341,13 +346,14 @@ unsafe extern "system" fn detour_wsa_recvfrom(
     {
         let recvd = unsafe { *bytes_recvd as usize };
         if recvd > 0 {
-            record_udp(peer, recvd, false);
+            let sample = unsafe { first_wsabuf_head(buffers, buffer_count) };
+            record_udp(peer, recvd, sample, false);
         }
     }
     ret
 }
 
-fn record_udp(peer: SocketAddrV4, bytes: usize, is_tx: bool) {
+fn record_udp(peer: SocketAddrV4, bytes: usize, sample: &[u8], is_tx: bool) {
     let now_ms = START_TIME.get().map_or(0, |start| {
         u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX)
     });
@@ -359,14 +365,29 @@ fn record_udp(peer: SocketAddrV4, bytes: usize, is_tx: bool) {
             return;
         };
         if is_tx {
-            telemetry.record_send(peer, bytes, now_ms)
+            telemetry.record_send(peer, bytes, sample, now_ms)
         } else {
-            telemetry.record_recv(peer, bytes, now_ms)
+            telemetry.record_recv(peer, bytes, sample, now_ms)
         }
     };
     for ev in events {
         log_line(&ev.to_string());
     }
+}
+
+unsafe fn slice_head<'a>(ptr: *const u8, len: usize) -> &'a [u8] {
+    if ptr.is_null() || len == 0 {
+        return &[];
+    }
+    unsafe { std::slice::from_raw_parts(ptr, len.min(32)) }
+}
+
+unsafe fn first_wsabuf_head<'a>(buffers: *const WSABUF, count: u32) -> &'a [u8] {
+    if buffers.is_null() || count == 0 {
+        return &[];
+    }
+    let first = unsafe { &*buffers };
+    unsafe { slice_head(first.buf, first.len as usize) }
 }
 
 unsafe fn sockaddr_ipv4(addr: *const SOCKADDR, len: c_int) -> Option<SocketAddrV4> {

@@ -35,9 +35,10 @@ impl CvarKind {
 }
 
 /// Returns true if a game log category/severity should be mirrored when filtering is enabled.
+/// Saber's log levels use L3 for Info and L4/L5 for Warning/Error.
 #[must_use]
 pub fn should_mirror_log(level: u32, category: &str, mirror_all: bool) -> bool {
-    if mirror_all || level >= 3 {
+    if mirror_all || level >= 4 {
         return true;
     }
     let lower = category.to_ascii_lowercase();
@@ -49,6 +50,7 @@ pub fn should_mirror_log(level: u32, category: &str, mirror_all: bool) -> bool {
         || lower.contains("match")
         || lower.contains("pros")
         || lower.contains("eos")
+        || lower.contains("hydra")
         || lower.contains("legacylog")
 }
 
@@ -60,7 +62,7 @@ pub const UNPACK_PROBES: &[(&str, bool)] = &[
     ("MR2/LegacyLog", true),
 ];
 
-/// Priority Redstone configuration variables targeted for Phase 1 runtime inspection and tuning.
+/// Priority Redstone configuration variables targeted for runtime inspection and tuning.
 pub const PRIORITY_CVARS: &[(&str, bool)] = &[
     ("RedstoneChannelManager.ConnectionDropReceiveTimeout", true),
     ("RedstoneChannelManager.ConnectionDropMinActiveTime", true),
@@ -71,24 +73,49 @@ pub const PRIORITY_CVARS: &[(&str, bool)] = &[
     ("RedstoneChannelManager.ConnectAttempts", true),
     ("RedstoneChannelManager.ReconnectAttempts", true),
     ("RedstoneChannelManager.ReconnectIntervals", true),
+    ("RedstoneChannelManager.SecureConnectAttempts", true),
+    ("RedstoneChannelManager.MaxChannelCount", true),
+    ("RedstoneChannelManager.BandwidthInterval", true),
     ("RedstoneChannelManager.CongestionPingMs", true),
     ("RedstoneChannelManager.CongestionMinTimeMs", true),
+    ("RedstoneChannelManager.CongestionPacketRate", true),
+    ("RedstoneChannelManager.LossDetectionWindowSize", true),
+    ("RedstoneChannelManager.StreamRttAverageGainFraction", true),
+    ("RedstoneDeliveryChannel.ConnectRequestCount", true),
+    ("RedstoneDeliveryChannel.ConnectRequestIntervalMs", true),
     ("RedstoneDeliveryChannel.ConnectRequestTimeoutMs", true),
     ("RedstoneDeliveryChannel.EstablishTimeoutMs", true),
     ("RedstoneDeliveryConnection.RetainLostPacketsMs", true),
     ("RedstoneDeliveryConnection.TimeoutMinMs", true),
     ("RedstoneDeliveryConnection.TimeoutMinToleranceMs", true),
     ("RedstoneDeliveryConnection.TimeoutDeviations", true),
+    ("RedstoneDeliveryConnection.InitialLatencyVarianceMs", true),
+    ("RedstoneDeliveryConnection.LatencyVarianceGain", true),
+    ("RedstoneDeliveryConnection.MaxPacketsToSendPerFrame", true),
+    (
+        "RedstoneDeliveryConnection.PacketSkippedOutoforderThreshold",
+        true,
+    ),
+    (
+        "RedstoneDeliveryConnection.DiscardAncientReplySeqThreshold",
+        true,
+    ),
+    ("RedstoneDeliveryConnection.SeqAdvanceRate", true),
     ("RedstoneGlobals.DebugDisableTimeout", true),
+    ("RedstoneGlobals.DesiredPacketRate", true),
     ("RedstoneGlobals.EnableIceKeepAlives", true),
     ("RedstoneGlobals.EnableAutoPortForwarding", true),
     ("RedstoneGlobals.IceConnectionTimeoutMs", true),
     ("RedstoneGlobals.PacketPayloadSize", true),
+    ("RedstoneGlobals.PacketMaxLabelsSize", true),
     ("RedstoneGlobals.StunServerUri", true),
     ("RedstoneEndpoints.StunDisableNonRelayed", true),
     ("RedstoneEndpoints.StunDisableSemiRelay", true),
     ("RedstoneEndpoints.StunDisableFullRelay", true),
+    ("RedstoneReliableQueue.HighPriorityEstimateBandwidth", true),
+    ("RedstoneReliableQueue.LowPriorityEstimateBandwidth", true),
     ("RedstoneSanitizing.DisconnectClientDataErrorCount", true),
+    ("Hydra5.EnableVerboseLogging", true),
 ];
 
 /// Diagnostic, logging, NAT, and disconnect strings used to locate Redstone's runtime hooks.

@@ -91,6 +91,10 @@ pub const PROXY_MTU_WARN_BYTES: usize = 1_180;
 const MAX_TRACKED_PEERS: usize = 32;
 const SUMMARY_INTERVAL_MS: u64 = 5_000;
 const RX_GAP_WARN_MS: u64 = 2_500;
+const STORM_WINDOW_MS: u64 = 1_000;
+const STORM_PPS_THRESHOLD: u64 = 250;
+const STORM_SAMPLE_COOLDOWN_MS: u64 = 5_000;
+const STUN_PORT: u16 = 3_478;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TelemetryEvent {
@@ -110,6 +114,13 @@ pub enum TelemetryEvent {
         peer: SocketAddrV4,
         gap_ms: u64,
     },
+    PacketStorm {
+        direction: &'static str,
+        peer: SocketAddrV4,
+        packets_in_window: u64,
+        packet_bytes: usize,
+        sample: Vec<u8>,
+    },
     Summary {
         local_port: Option<u16>,
         peers: usize,
@@ -119,6 +130,7 @@ pub enum TelemetryEvent {
         rx_bytes: u64,
         max_tx_payload: usize,
         max_rx_payload: usize,
+        top_peers: String,
     },
 }
 
@@ -140,6 +152,22 @@ impl fmt::Display for TelemetryEvent {
             Self::PeerRxGap { peer, gap_ms } => {
                 write!(f, "udp.rx_gap: peer={peer} silence_ms={gap_ms}")
             }
+            Self::PacketStorm {
+                direction,
+                peer,
+                packets_in_window,
+                packet_bytes,
+                sample,
+            } => {
+                write!(
+                    f,
+                    "udp.storm: dir={direction} peer={peer} pps={packets_in_window} len={packet_bytes} head="
+                )?;
+                for byte in sample {
+                    write!(f, "{byte:02x}")?;
+                }
+                Ok(())
+            }
             Self::Summary {
                 local_port,
                 peers,
@@ -149,9 +177,10 @@ impl fmt::Display for TelemetryEvent {
                 rx_bytes,
                 max_tx_payload,
                 max_rx_payload,
+                top_peers,
             } => write!(
                 f,
-                "udp.summary: port={} peers={peers} tx={tx_packets}pkt/{tx_bytes}B(max={max_tx_payload}B) rx={rx_packets}pkt/{rx_bytes}B(max={max_rx_payload}B)",
+                "udp.summary: port={} peers={peers} tx={tx_packets}pkt/{tx_bytes}B(max={max_tx_payload}B) rx={rx_packets}pkt/{rx_bytes}B(max={max_rx_payload}B) active=[{top_peers}]",
                 local_port.map_or_else(|| "?".to_owned(), |p| p.to_string())
             ),
         }
@@ -162,8 +191,15 @@ impl fmt::Display for TelemetryEvent {
 struct PeerStats {
     tx_packets: u64,
     rx_packets: u64,
+    tx_bytes: u64,
+    rx_bytes: u64,
+    interval_tx: u64,
+    interval_rx: u64,
     last_rx_ms: Option<u64>,
     gap_warned: bool,
+    tx_window_start_ms: u64,
+    tx_window_count: u64,
+    last_storm_log_ms: Option<u64>,
 }
 
 #[derive(Debug, Default)]
@@ -195,6 +231,7 @@ impl UdpTelemetry {
         &mut self,
         peer: SocketAddrV4,
         bytes: usize,
+        sample: &[u8],
         now_ms: u64,
     ) -> Vec<TelemetryEvent> {
         let mut events = Vec::new();
@@ -210,7 +247,7 @@ impl UdpTelemetry {
             });
         }
 
-        self.touch_peer(peer, "tx", now_ms, &mut events);
+        self.touch_peer(peer, "tx", bytes, sample, now_ms, &mut events);
         self.maybe_emit_summary(now_ms, &mut events);
         events
     }
@@ -219,6 +256,7 @@ impl UdpTelemetry {
         &mut self,
         peer: SocketAddrV4,
         bytes: usize,
+        sample: &[u8],
         now_ms: u64,
     ) -> Vec<TelemetryEvent> {
         let mut events = Vec::new();
@@ -234,7 +272,7 @@ impl UdpTelemetry {
             });
         }
 
-        self.touch_peer(peer, "rx", now_ms, &mut events);
+        self.touch_peer(peer, "rx", bytes, sample, now_ms, &mut events);
         self.maybe_emit_summary(now_ms, &mut events);
         events
     }
@@ -243,6 +281,8 @@ impl UdpTelemetry {
         &mut self,
         peer: SocketAddrV4,
         direction: &'static str,
+        bytes: usize,
+        sample: &[u8],
         now_ms: u64,
         events: &mut Vec<TelemetryEvent>,
     ) {
@@ -252,11 +292,35 @@ impl UdpTelemetry {
         }
         let stats = self.peers.entry(peer).or_default();
         if is_new {
+            stats.tx_window_start_ms = now_ms;
             events.push(TelemetryEvent::NewPeer { peer, direction });
         }
         if direction == "tx" {
             stats.tx_packets = stats.tx_packets.saturating_add(1);
-            if let Some(last_rx) = stats.last_rx_ms {
+            stats.tx_bytes = stats.tx_bytes.saturating_add(bytes as u64);
+            stats.interval_tx = stats.interval_tx.saturating_add(1);
+            if now_ms.saturating_sub(stats.tx_window_start_ms) >= STORM_WINDOW_MS {
+                stats.tx_window_start_ms = now_ms;
+                stats.tx_window_count = 1;
+            } else {
+                stats.tx_window_count = stats.tx_window_count.saturating_add(1);
+                let cooled_down = stats
+                    .last_storm_log_ms
+                    .is_none_or(|prev| now_ms.saturating_sub(prev) >= STORM_SAMPLE_COOLDOWN_MS);
+                if stats.tx_window_count >= STORM_PPS_THRESHOLD && cooled_down {
+                    stats.last_storm_log_ms = Some(now_ms);
+                    events.push(TelemetryEvent::PacketStorm {
+                        direction: "tx",
+                        peer,
+                        packets_in_window: stats.tx_window_count,
+                        packet_bytes: bytes,
+                        sample: sample[..sample.len().min(32)].to_vec(),
+                    });
+                }
+            }
+            if peer.port() != STUN_PORT
+                && let Some(last_rx) = stats.last_rx_ms
+            {
                 let gap = now_ms.saturating_sub(last_rx);
                 if gap >= RX_GAP_WARN_MS && !stats.gap_warned {
                     stats.gap_warned = true;
@@ -265,6 +329,8 @@ impl UdpTelemetry {
             }
         } else {
             stats.rx_packets = stats.rx_packets.saturating_add(1);
+            stats.rx_bytes = stats.rx_bytes.saturating_add(bytes as u64);
+            stats.interval_rx = stats.interval_rx.saturating_add(1);
             stats.last_rx_ms = Some(now_ms);
             stats.gap_warned = false;
         }
@@ -273,6 +339,24 @@ impl UdpTelemetry {
     fn maybe_emit_summary(&mut self, now_ms: u64, events: &mut Vec<TelemetryEvent>) {
         if now_ms.saturating_sub(self.last_summary_ms) >= SUMMARY_INTERVAL_MS {
             self.last_summary_ms = now_ms;
+            let mut active: Vec<(SocketAddrV4, u64, u64)> = self
+                .peers
+                .iter_mut()
+                .filter_map(|(&addr, stats)| {
+                    let tx = stats.interval_tx;
+                    let rx = stats.interval_rx;
+                    stats.interval_tx = 0;
+                    stats.interval_rx = 0;
+                    (tx > 0 || rx > 0).then_some((addr, tx, rx))
+                })
+                .collect();
+            active.sort_by_key(|a| std::cmp::Reverse(a.1 + a.2));
+            let top_peers = active
+                .into_iter()
+                .take(4)
+                .map(|(addr, tx, rx)| format!("{addr}(+{tx}tx/+{rx}rx)"))
+                .collect::<Vec<_>>()
+                .join(", ");
             events.push(TelemetryEvent::Summary {
                 local_port: self.local_port,
                 peers: self.peers.len(),
@@ -282,6 +366,7 @@ impl UdpTelemetry {
                 rx_bytes: self.rx_bytes,
                 max_tx_payload: self.max_tx_payload,
                 max_rx_payload: self.max_rx_payload,
+                top_peers,
             });
         }
     }

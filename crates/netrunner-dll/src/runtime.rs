@@ -13,7 +13,7 @@ use netrunner_core::pe::{PeLayout, parse_rtti_type_name};
 use netrunner_core::redstone::{CvarKind, UNPACK_PROBES, all_probe_anchors, should_mirror_log};
 use netrunner_core::scanner::{
     AnchorProbe, decode_cvar_init_site, decode_log_v_from_wrapper, find_next_call_target,
-    probe_anchors, shannon_entropy,
+    probe_anchors, shannon_entropy, validate_log_b_prologue,
 };
 use windows_sys::Win32::Foundation::HMODULE;
 use windows_sys::Win32::System::LibraryLoader::{
@@ -33,6 +33,14 @@ type FnLogV = unsafe extern "system" fn(
     *const c_char,
     *const *const c_void,
 );
+type FnLogB = unsafe extern "system" fn(
+    *mut c_void,
+    u32,
+    *const c_char,
+    *const c_char,
+    *const c_char,
+    *mut c_void,
+);
 type FnVsnprintf = unsafe extern "C" fn(*mut c_char, usize, *const c_char, *const c_void) -> c_int;
 
 struct InstalledHook(#[allow(dead_code)] InlineHook);
@@ -40,9 +48,19 @@ struct InstalledHook(#[allow(dead_code)] InlineHook);
 unsafe impl Send for InstalledHook {}
 unsafe impl Sync for InstalledHook {}
 
+struct ManagedCvar {
+    name: String,
+    obj_ptr: usize,
+    kind: CvarKind,
+    value: CvarValue,
+}
+
 static GLOBAL_LOG: OnceLock<Mutex<Logger>> = OnceLock::new();
+static APPLIED_CVARS: OnceLock<Mutex<Vec<ManagedCvar>>> = OnceLock::new();
 static LOG_HOOK: OnceLock<InstalledHook> = OnceLock::new();
+static LOG_B_HOOK: OnceLock<InstalledHook> = OnceLock::new();
 static ORIG_LOG_V: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+static ORIG_LOG_B: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 static VSNPRINTF_FN: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 static MIRROR_ALL_CATEGORIES: AtomicBool = AtomicBool::new(false);
 
@@ -326,12 +344,73 @@ fn process_cvars(
 
         if apply_cvar_value(obj_ptr, &probe.anchor, kind, &stock_desc, override_val) {
             applied += 1;
+            let list = APPLIED_CVARS.get_or_init(|| Mutex::new(Vec::new()));
+            if let Ok(mut guard) = list.lock() {
+                guard.push(ManagedCvar {
+                    name: probe.anchor.clone(),
+                    obj_ptr: obj_ptr as usize,
+                    kind,
+                    value: override_val.clone(),
+                });
+            }
         }
     }
 
     log_line(&format!(
         "cvar.summary: discovered={discovered} applied={applied}"
     ));
+}
+
+/// Re-verifies all configured Redstone cvar overrides right before networking begins,
+/// re-applying any values that the game's startup `game.cfg` or reset pass overwrote.
+pub(crate) fn ensure_cvar_overrides(trigger: &str) {
+    let Some(list) = APPLIED_CVARS.get() else {
+        return;
+    };
+    let Ok(guard) = list.lock() else {
+        return;
+    };
+    let mut reapplied = 0usize;
+    for entry in guard.iter() {
+        let obj_ptr = entry.obj_ptr as *mut u8;
+        if !cvar_matches_value(obj_ptr, entry.kind, &entry.value) {
+            let current = read_cvar_display(obj_ptr, entry.kind);
+            if apply_cvar_value(obj_ptr, &entry.name, entry.kind, &current, &entry.value) {
+                log_line(&format!(
+                    "cvar.reapplied: trigger={trigger} name={} was={current} -> {}",
+                    entry.name, entry.value
+                ));
+                reapplied += 1;
+            }
+        }
+    }
+    if reapplied > 0 {
+        log_line(&format!(
+            "cvar.reapply_summary: trigger={trigger} reapplied={reapplied}"
+        ));
+    }
+}
+
+#[allow(clippy::cast_possible_truncation)]
+fn cvar_matches_value(obj_ptr: *const u8, kind: CvarKind, expected: &CvarValue) -> bool {
+    unsafe {
+        let val_ptr = obj_ptr.add(0x28);
+        match (kind, expected) {
+            (CvarKind::Bool, CvarValue::Bool(v)) => (*val_ptr != 0) == *v,
+            (CvarKind::Int32, CvarValue::Int(v)) => {
+                i32::try_from(*v).is_ok_and(|v32| val_ptr.cast::<i32>().read_unaligned() == v32)
+            }
+            (CvarKind::Float32, CvarValue::Float(v)) => {
+                (val_ptr.cast::<f32>().read_unaligned() - (*v as f32)).abs() < f32::EPSILON
+            }
+            (CvarKind::Float32, CvarValue::Int(v)) => {
+                #[allow(clippy::cast_precision_loss)]
+                let expected_f = *v as f32;
+                (val_ptr.cast::<f32>().read_unaligned() - expected_f).abs() < f32::EPSILON
+            }
+            _ => true,
+        }
+    }
 }
 
 fn verify_cvar_object_name(obj_bytes: &[u8], expected: &str) -> bool {
@@ -383,13 +462,18 @@ fn apply_cvar_value(
         let val_ptr = obj_ptr.add(0x28);
         match (kind, value) {
             (CvarKind::Bool, CvarValue::Bool(v)) => {
-                val_ptr.write(u8::from(*v));
+                let b = u8::from(*v);
+                // Write both slots (+0x28 default/live and +0x29 live/default).
+                val_ptr.write(b);
+                val_ptr.add(1).write(b);
                 log_line(&format!("cvar.applied: {name} (bool) {stock_desc} -> {v}"));
                 true
             }
             (CvarKind::Int32, CvarValue::Int(v)) => {
                 if let Ok(v32) = i32::try_from(*v) {
+                    // Write both +0x28 and +0x2c so both current and default slots carry the override.
                     val_ptr.cast::<i32>().write_unaligned(v32);
+                    val_ptr.add(4).cast::<i32>().write_unaligned(v32);
                     log_line(&format!("cvar.applied: {name} (i32) {stock_desc} -> {v32}"));
                     true
                 } else {
@@ -402,6 +486,7 @@ fn apply_cvar_value(
             (CvarKind::Float32, CvarValue::Float(v)) => {
                 let f = *v as f32;
                 val_ptr.cast::<f32>().write_unaligned(f);
+                val_ptr.add(4).cast::<f32>().write_unaligned(f);
                 log_line(&format!("cvar.applied: {name} (f32) {stock_desc} -> {f}"));
                 true
             }
@@ -409,6 +494,7 @@ fn apply_cvar_value(
                 #[allow(clippy::cast_precision_loss)]
                 let f = *v as f32;
                 val_ptr.cast::<f32>().write_unaligned(f);
+                val_ptr.add(4).cast::<f32>().write_unaligned(f);
                 log_line(&format!("cvar.applied: {name} (f32) {stock_desc} -> {f}"));
                 true
             }
@@ -435,44 +521,73 @@ fn install_logger_hook(host_base: *mut u8, text: &[u8], text_rva: u32, probes: &
         "MR2/LegacyLog",
         "NatInfo: type %d",
     ];
-    let mut target: Option<(u32, usize)> = None;
-    'outer: for anchor_name in log_anchors {
+    let mut log_v_target: Option<(u32, usize)> = None;
+    let mut binary_log_target: Option<(u32, usize)> = None;
+
+    for anchor_name in log_anchors {
         let Some(probe) = probes.iter().find(|p| p.anchor == anchor_name) else {
             continue;
         };
         for site in &probe.xrefs {
-            if let Some((_, wrapper_rva)) =
+            let Some((_, call_target)) =
                 find_next_call_target(text, text_rva, site.instruction_rva, 32)
-                && let Some(found) = decode_log_v_from_wrapper(text, text_rva, wrapper_rva)
+            else {
+                continue;
+            };
+            if log_v_target.is_none()
+                && let Some(found) = decode_log_v_from_wrapper(text, text_rva, call_target)
             {
-                target = Some(found);
-                break 'outer;
+                log_v_target = Some(found);
+            }
+            if binary_log_target.is_none()
+                && let Some(found) = validate_log_b_prologue(text, text_rva, call_target)
+            {
+                binary_log_target = Some(found);
             }
         }
     }
 
-    let Some((log_v_rva, stolen_len)) = target else {
-        log_line("info: game log_v target did not match expected signature; skipping log hook");
-        return;
-    };
+    if let Some((log_v_rva, stolen_len)) = log_v_target {
+        let target_ptr = unsafe { host_base.add(log_v_rva as usize) };
+        let detour_ptr = (detour_log_v as *const ()).cast::<u8>();
+        if let Some(hook) = unsafe { InlineHook::install(target_ptr, detour_ptr, stolen_len) } {
+            ORIG_LOG_V.store(
+                hook.trampoline().cast_mut().cast::<c_void>(),
+                Ordering::Release,
+            );
+            let _ = LOG_HOOK.set(InstalledHook(hook));
+            log_line(&format!(
+                "hook.installed: game log_v rva=0x{log_v_rva:x} stolen={stolen_len}"
+            ));
+        } else {
+            log_line(&format!(
+                "warn: failed to install inline hook on log_v at rva=0x{log_v_rva:x}"
+            ));
+        }
+    } else {
+        log_line("info: game log_v target did not match expected signature; skipping log_v hook");
+    }
 
-    let target_ptr = unsafe { host_base.add(log_v_rva as usize) };
-    let detour_ptr = (detour_log_v as *const ()).cast::<u8>();
-    let Some(hook) = (unsafe { InlineHook::install(target_ptr, detour_ptr, stolen_len) }) else {
-        log_line(&format!(
-            "warn: failed to install inline hook on log_v at rva=0x{log_v_rva:x}"
-        ));
-        return;
-    };
-
-    ORIG_LOG_V.store(
-        hook.trampoline().cast_mut().cast::<c_void>(),
-        Ordering::Release,
-    );
-    let _ = LOG_HOOK.set(InstalledHook(hook));
-    log_line(&format!(
-        "hook.installed: game log_v rva=0x{log_v_rva:x} stolen={stolen_len}"
-    ));
+    if let Some((binary_log_rva, stolen_len)) = binary_log_target {
+        let target_ptr = unsafe { host_base.add(binary_log_rva as usize) };
+        let detour_ptr = (detour_log_b as *const ()).cast::<u8>();
+        if let Some(hook) = unsafe { InlineHook::install(target_ptr, detour_ptr, stolen_len) } {
+            ORIG_LOG_B.store(
+                hook.trampoline().cast_mut().cast::<c_void>(),
+                Ordering::Release,
+            );
+            let _ = LOG_B_HOOK.set(InstalledHook(hook));
+            log_line(&format!(
+                "hook.installed: game log_b rva=0x{binary_log_rva:x} stolen={stolen_len}"
+            ));
+        } else {
+            log_line(&format!(
+                "warn: failed to install inline hook on log_b at rva=0x{binary_log_rva:x}"
+            ));
+        }
+    } else {
+        log_line("info: game log_b target did not match expected signature; skipping log_b hook");
+    }
 }
 
 fn resolve_vsnprintf() -> Option<*mut c_void> {
@@ -525,6 +640,45 @@ unsafe extern "system" fn detour_log_v(
         let orig: FnLogV = unsafe { std::mem::transmute(orig_ptr) };
         unsafe {
             orig(ctx, level, category, tag, fmt, va_ptr);
+        }
+    }
+}
+
+unsafe extern "system" fn detour_log_b(
+    logger: *mut c_void,
+    level: u32,
+    category: *const c_char,
+    tag: *const c_char,
+    fmt: *const c_char,
+    out_record: *mut c_void,
+) {
+    let reentrant = IN_LOG_DETOUR.with(|flag| {
+        if flag.get() {
+            true
+        } else {
+            flag.set(true);
+            false
+        }
+    });
+
+    if !reentrant {
+        let cat_str = unsafe { cstr_lossy(category) };
+        let mirror_all = MIRROR_ALL_CATEGORIES.load(Ordering::Relaxed);
+        if should_mirror_log(level, &cat_str, mirror_all) && !fmt.is_null() {
+            let fmt_str = unsafe { cstr_lossy(fmt) };
+            let trimmed = fmt_str.trim_end_matches(['\r', '\n']);
+            if !trimmed.is_empty() {
+                log_line(&format!("game.b[L{level} {cat_str}] {trimmed}"));
+            }
+        }
+        IN_LOG_DETOUR.with(|flag| flag.set(false));
+    }
+
+    let orig_ptr = ORIG_LOG_B.load(Ordering::Acquire);
+    if !orig_ptr.is_null() {
+        let orig: FnLogB = unsafe { std::mem::transmute(orig_ptr) };
+        unsafe {
+            orig(logger, level, category, tag, fmt, out_record);
         }
     }
 }

@@ -287,6 +287,70 @@ pub fn decode_log_v_from_wrapper(
     Some((log_v_rva, LOG_V_PROLOGUE.len()))
 }
 
+/// Validates Saber's release binary logger (`log_b`) non-RIP-relative 15-byte prologue
+/// (`mov [rsp+8], rbx; mov [rsp+0x18], rsi; push rdi; sub rsp, 0x20`).
+#[must_use]
+pub fn validate_log_b_prologue(text: &[u8], text_rva: u32, fn_rva: u32) -> Option<(u32, usize)> {
+    const LOG_B_PROLOGUE: &[u8] = &[
+        0x48, 0x89, 0x5C, 0x24, 0x08, // mov [rsp+0x08], rbx
+        0x48, 0x89, 0x74, 0x24, 0x18, // mov [rsp+0x18], rsi
+        0x57, // push rdi
+        0x48, 0x83, 0xEC, 0x20, // sub rsp, 0x20
+    ];
+
+    let off = usize::try_from(fn_rva.checked_sub(text_rva)?).ok()?;
+    let prologue = text.get(off..off + LOG_B_PROLOGUE.len())?;
+    (prologue == LOG_B_PROLOGUE).then_some((fn_rva, LOG_B_PROLOGUE.len()))
+}
+
+/// Scans `.text` for RIP-relative `MOV` (`8B`/`89`/`0F B6`/`F3 0F 10`) or `LEA` (`8D`)
+/// instructions referencing any RVA in `targets`.
+#[must_use]
+pub fn find_rip_data_refs(text: &[u8], text_rva: u32, targets: &[u32]) -> Vec<(u32, u32)> {
+    if text.len() < 7 || targets.is_empty() {
+        return Vec::new();
+    }
+    let mut sorted = targets.to_vec();
+    sorted.sort_unstable();
+    sorted.dedup();
+
+    let mut hits = Vec::new();
+    let limit = text.len() - 6;
+    for i in 0..=limit {
+        let b0 = text[i];
+        // Match 6-byte RIP-relative (`8B/89/8D/3B/39/0F B6` with ModRM mod=00, rm=101)
+        let (inst_len, disp_off) =
+            if matches!(b0, 0x8B | 0x89 | 0x8D | 0x3B | 0x39) && (text[i + 1] & 0xC7) == 0x05 {
+                (6usize, 2usize)
+            } else if (b0 == 0x48 || b0 == 0x4C || b0 == 0x44)
+                && i + 7 <= text.len()
+                && matches!(text[i + 1], 0x8B | 0x89 | 0x8D | 0x3B | 0x39)
+                && (text[i + 2] & 0xC7) == 0x05
+            {
+                (7usize, 3usize)
+            } else {
+                continue;
+            };
+        let disp = i32::from_le_bytes([
+            text[i + disp_off],
+            text[i + disp_off + 1],
+            text[i + disp_off + 2],
+            text[i + disp_off + 3],
+        ]);
+        let Ok(off_u32) = u32::try_from(i) else {
+            break;
+        };
+        let inst_rva = text_rva.wrapping_add(off_u32);
+        let target = inst_rva
+            .wrapping_add(u32::try_from(inst_len).unwrap_or(6))
+            .wrapping_add_signed(disp);
+        if sorted.binary_search(&target).is_ok() {
+            hits.push((inst_rva, target));
+        }
+    }
+    hits
+}
+
 /// Computes Shannon entropy in bits/byte over a byte sample (encrypted `.text` is ~7.99; x64 code is ~6.0-6.7).
 #[must_use]
 #[allow(clippy::cast_precision_loss)]

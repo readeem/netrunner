@@ -6,7 +6,7 @@ use netrunner_core::pe::{PeLayout, find_import_iat_slots, parse_rtti_type_name};
 use netrunner_core::redstone::{CvarKind, UNPACK_PROBES, all_probe_anchors, should_mirror_log};
 use netrunner_core::scanner::{
     decode_cvar_init_site, decode_log_v_from_wrapper, find_next_call_target, find_pattern,
-    parse_pattern, probe_anchors, shannon_entropy,
+    parse_pattern, probe_anchors, shannon_entropy, validate_log_b_prologue,
 };
 
 fn build_synthetic_pe(text: &[u8], rdata: &[u8]) -> Vec<u8> {
@@ -256,6 +256,16 @@ fn decoders_resolve_saber_cvar_rtti_and_logger_wrapper() {
         Some((log_v_rva, 16))
     );
 
+    // 2b. Validate release log_b prologue at text+0x100.
+    let binary_logger_rva = text_rva + 0x100;
+    text[0x100..0x10F].copy_from_slice(&[
+        0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x74, 0x24, 0x18, 0x57, 0x48, 0x83, 0xEC, 0x20,
+    ]);
+    assert_eq!(
+        validate_log_b_prologue(&text, text_rva, binary_logger_rva),
+        Some((binary_logger_rva, 15))
+    );
+
     // 3. Build synthetic MSVC x64 RTTI in .rdata and classify it.
     let mut rdata = vec![0u8; 0x200];
     let td_rva = rdata_rva + 0x100;
@@ -271,8 +281,8 @@ fn decoders_resolve_saber_cvar_rtti_and_logger_wrapper() {
         .expect("parse synthetic RTTI");
     assert_eq!(CvarKind::from_rtti_name(&rtti), Some(CvarKind::Int32));
     assert!(should_mirror_log(2, "network/mesh_host", false));
-    assert!(!should_mirror_log(2, "render/shadows", false));
-    assert!(should_mirror_log(3, "render/shadows", false));
+    assert!(!should_mirror_log(3, "render/shadows", false));
+    assert!(should_mirror_log(4, "render/shadows", false));
 }
 
 #[test]
@@ -300,7 +310,7 @@ fn network_ranking_udp_telemetry_and_iat_parsing_work_end_to_end() {
         Some(TelemetryEvent::Bound { addr: bind_addr })
     );
     let peer = SocketAddrV4::new(Ipv4Addr::new(100, 64, 0, 2), 48_880);
-    let ev1 = telemetry.record_send(peer, 1_100, 100);
+    let ev1 = telemetry.record_send(peer, 1_100, &[0xAA, 0xBB], 100);
     assert!(ev1.contains(&TelemetryEvent::NewPeer {
         peer,
         direction: "tx"
@@ -311,14 +321,14 @@ fn network_ranking_udp_telemetry_and_iat_parsing_work_end_to_end() {
         exceeds_proxy_mtu: false
     }));
 
-    let ev2 = telemetry.record_recv(peer, 1_264, 200);
+    let ev2 = telemetry.record_recv(peer, 1_264, &[0xCC], 200);
     assert!(ev2.contains(&TelemetryEvent::NewMaxPayload {
         direction: "rx",
         bytes: 1_264,
         exceeds_proxy_mtu: true
     }));
 
-    let ev3 = telemetry.record_send(peer, 64, 5_500);
+    let ev3 = telemetry.record_send(peer, 64, &[0xDD], 5_500);
     assert!(
         ev3.iter()
             .any(|e| matches!(e, TelemetryEvent::PeerRxGap { gap_ms, .. } if *gap_ms >= 2_500))
@@ -327,6 +337,24 @@ fn network_ranking_udp_telemetry_and_iat_parsing_work_end_to_end() {
         ev3.iter()
             .any(|e| matches!(e, TelemetryEvent::Summary { peers: 1, .. }))
     );
+
+    // Storm detection triggers when a single peer receives >= 250 TX packets within 1 s
+    let mut storm_seen = false;
+    for i in 0..260u64 {
+        let evs = telemetry.record_send(peer, 78, &[0x40, 0x00, 0x00, 0x4A], 10_000 + i);
+        if evs.iter().any(|e| {
+            matches!(
+                e,
+                TelemetryEvent::PacketStorm {
+                    packet_bytes: 78,
+                    ..
+                }
+            )
+        }) {
+            storm_seen = true;
+        }
+    }
+    assert!(storm_seen, "expected packet storm detection above 250 pps");
 
     // 3. Synthetic PE32+ import directory parsing (named + ordinal IAT slots)
     let mut pe = build_synthetic_pe(&[0x90; 16], &[0; 16]);
