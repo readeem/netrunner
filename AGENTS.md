@@ -32,4 +32,4 @@ Run `mise run check` before handoff (`mise tasks` lists narrower tasks including
 
 ## Project status
 
-Verified end-to-end on live 3-player SnowRunner co-op (`v0.1.1`): `version.dll` proxy, post-SteamStub unpack detection, RTTI-verified `apCFG_VAR` overrides with `bind`/`GetAdaptersInfo` re-application, `MaxPacketsToSendPerFrame` (`32 -> 4`) join-storm cap, `PacketPayloadSize` (`1264 -> 1100`) proxy MTU cap, `log_v` + `log_b` engine log mirroring, `IPHLPAPI!GetAdaptersInfo` virtual LAN reordering, and `WS2_32` per-peer/storm UDP telemetry are live and verified.
+Verified end-to-end on live 3-player SnowRunner co-op (`v1.0.0`): `version.dll` proxy, post-SteamStub unpack detection, RTTI-verified `apCFG_VAR` overrides with `bind`/`GetAdaptersInfo` re-application, `MaxPacketsToSendPerFrame` (`32 -> 4`) join-storm cap, `PacketPayloadSize` (`1264 -> 1100`) proxy MTU cap, `log_v` + `log_b` engine log mirroring, buffered/bounded logging, `IPHLPAPI!GetAdaptersInfo` virtual LAN reordering, and `WS2_32` per-peer/storm UDP telemetry are live and verified.

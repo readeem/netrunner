@@ -24,7 +24,7 @@ Live 3-player telemetry across host and both peers captured the exact mechanism:
 3. With the stock `RedstoneDeliveryConnection.MaxPacketsToSendPerFrame = 32` at ~155 host FPS, Redstone blasts **~5,000 pkt/s** (`32 * FPS`, ~160,000 tiny packets over ~45 seconds) into Player 1 until Player 1's channel times out and drops. The instant Player 1 is kicked, host TX immediately drops back to ~14 pkt/s.
 4. This directly explains why community workarounds (capping FPS, sitting in the garage, or Alt-Tabbing the host window to throttle frame rate) reduced kicks.
 
-**Verified fix (`v0.1.1`):** Capping `RedstoneDeliveryConnection.MaxPacketsToSendPerFrame` from `32` to `4` (combined with `RetainLostPacketsMs = 15000`, `PacketPayloadSize = 1100`, and 30 s channel timeouts) limits the `JoinClient` burst to ~250 pps for under a second (~445 packets total). The queue drains cleanly in the next window and all 3 players remain connected with zero drops.
+**Verified fix:** Capping `RedstoneDeliveryConnection.MaxPacketsToSendPerFrame` from `32` to `4` (combined with `RetainLostPacketsMs = 15000`, `PacketPayloadSize = 1100`, and 30 s channel timeouts) limits the `JoinClient` burst to ~250 pps for under a second (~445 packets total). The queue drains cleanly in the next window and all 3 players remain connected with zero drops.
 
 ### 2. Proxy Tunnel and VPN Fragmentation
 
