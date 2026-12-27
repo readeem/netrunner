@@ -31,4 +31,4 @@ Run `mise run check` before handoff (`mise tasks` lists narrower tasks including
 
 ## Project status
 
-Phase 1 in progress: `version.dll` proxy, config/logging, deferred post-SteamStub unpack detection, and Redstone `.text`/`.rdata` xref probing are implemented; live Redstone cvar/logger hook signatures and Phase 2/3 transport work follow once verified against a live session log.
+Phase 1 implemented and verified on SnowRunner: `version.dll` proxy, config/logging, post-SteamStub unpack detection, dynamic RTTI-verified `apCFG_VAR` Redstone CVar overrides, and dynamic `log_v` inline detour are live. Co-op session log capture, Phase 2 root-cause patching, and Phase 3 `GetAdaptersInfo` virtual LAN prioritization follow.
