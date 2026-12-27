@@ -114,7 +114,9 @@ impl Default for Config {
             mirror_game_logs: true,
             mirror_all_categories: false,
             log_udp_telemetry: true,
-            prefer_virtual_lan: true,
+            // Off by default until live co-op testing confirms Redstone binds 0.0.0.0 rather than
+            // GetAdaptersInfo[0], keeping mixed Tailnet + non-Tailnet Steam invites safe.
+            prefer_virtual_lan: false,
             preferred_cidrs: Vec::new(),
             unpack_timeout_ms: 15_000,
             cvars: default_cvar_overrides(),

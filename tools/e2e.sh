@@ -48,7 +48,7 @@ if command -v wine >/dev/null 2>&1; then
   grep -q "iat.installed: WS2_32.dll!sendto" "$dir1/netrunner.log"
   grep -q "iat.installed: WS2_32.dll!recvfrom" "$dir1/netrunner.log"
   grep -q "adapter.seen:" "$dir1/netrunner.log"
-  grep -q "udp.bind: local_port=48881" "$dir1/netrunner.log"
+  grep -q "udp.bind: local_addr=127.0.0.1:48881" "$dir1/netrunner.log"
   grep -q "udp.peer: addr=127.0.0.1:48881 first_seen=tx" "$dir1/netrunner.log"
   grep -q "udp.max_payload: dir=tx bytes=1100 proxy_mtu_risk=false" "$dir1/netrunner.log"
   grep -q "udp.max_payload: dir=rx bytes=1100 proxy_mtu_risk=false" "$dir1/netrunner.log"

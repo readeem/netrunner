@@ -95,7 +95,7 @@ const RX_GAP_WARN_MS: u64 = 2_500;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TelemetryEvent {
     Bound {
-        port: u16,
+        addr: SocketAddrV4,
     },
     NewPeer {
         peer: SocketAddrV4,
@@ -125,7 +125,7 @@ pub enum TelemetryEvent {
 impl fmt::Display for TelemetryEvent {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Bound { port } => write!(f, "udp.bind: local_port={port}"),
+            Self::Bound { addr } => write!(f, "udp.bind: local_addr={addr}"),
             Self::NewPeer { peer, direction } => {
                 write!(f, "udp.peer: addr={peer} first_seen={direction}")
             }
@@ -180,15 +180,15 @@ pub struct UdpTelemetry {
 }
 
 impl UdpTelemetry {
-    pub fn record_bind(&mut self, port: u16) -> Option<TelemetryEvent> {
-        if port == 0 {
+    pub fn record_bind(&mut self, addr: SocketAddrV4) -> Option<TelemetryEvent> {
+        if addr.port() == 0 {
             return None;
         }
-        if self.local_port == Some(port) {
+        if self.local_port == Some(addr.port()) {
             return None;
         }
-        self.local_port = Some(port);
-        Some(TelemetryEvent::Bound { port })
+        self.local_port = Some(addr.port());
+        Some(TelemetryEvent::Bound { addr })
     }
 
     pub fn record_send(

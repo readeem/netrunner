@@ -294,9 +294,10 @@ fn network_ranking_udp_telemetry_and_iat_parsing_work_end_to_end() {
 
     // 2. UDP telemetry tracks bind, peers, proxy MTU risk, rx silence gaps, and periodic summaries
     let mut telemetry = UdpTelemetry::default();
+    let bind_addr = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 48_880);
     assert_eq!(
-        telemetry.record_bind(48_880),
-        Some(TelemetryEvent::Bound { port: 48_880 })
+        telemetry.record_bind(bind_addr),
+        Some(TelemetryEvent::Bound { addr: bind_addr })
     );
     let peer = SocketAddrV4::new(Ipv4Addr::new(100, 64, 0, 2), 48_880);
     let ev1 = telemetry.record_send(peer, 1_100, 100);

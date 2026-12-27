@@ -205,7 +205,7 @@ unsafe extern "system" fn detour_bind(s: SOCKET, name: *const SOCKADDR, namelen:
         && let Some(addr) = unsafe { sockaddr_ipv4(name, namelen) }
         && let Some(lock) = TELEMETRY.get()
         && let Ok(mut telemetry) = lock.lock()
-        && let Some(ev) = telemetry.record_bind(addr.port())
+        && let Some(ev) = telemetry.record_bind(addr)
     {
         log_line(&ev.to_string());
     }
