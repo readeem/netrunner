@@ -1,6 +1,10 @@
 #[cfg(windows)]
 mod hook;
 #[cfg(windows)]
+mod iat;
+#[cfg(windows)]
+mod net_hooks;
+#[cfg(windows)]
 mod proxy;
 #[cfg(windows)]
 mod runtime;

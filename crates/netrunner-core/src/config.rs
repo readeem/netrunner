@@ -3,6 +3,8 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
+use crate::network::Ipv4Cidr;
+
 pub const MAX_CONFIG_BYTES: usize = 64 * 1024;
 const MIN_UNPACK_TIMEOUT_MS: u64 = 100;
 const MAX_UNPACK_TIMEOUT_MS: u64 = 60_000;
@@ -36,7 +38,9 @@ pub struct Config {
     pub apply_cvar_overrides: bool,
     pub mirror_game_logs: bool,
     pub mirror_all_categories: bool,
+    pub log_udp_telemetry: bool,
     pub prefer_virtual_lan: bool,
+    pub preferred_cidrs: Vec<Ipv4Cidr>,
     pub unpack_timeout_ms: u64,
     pub cvars: BTreeMap<String, CvarValue>,
 }
@@ -48,6 +52,7 @@ pub enum ConfigError {
     Parse(String),
     InvalidLogFile(String),
     InvalidCvarName(String),
+    InvalidCidr(String),
 }
 
 impl fmt::Display for ConfigError {
@@ -73,6 +78,9 @@ impl fmt::Display for ConfigError {
                     "cvar name {name:?} must be an ASCII Redstone.* identifier"
                 )
             }
+            Self::InvalidCidr(cidr) => {
+                write!(f, "preferred_cidrs entry {cidr:?} is not a valid IPv4 CIDR")
+            }
         }
     }
 }
@@ -88,7 +96,9 @@ struct RawConfig {
     apply_cvar_overrides: Option<bool>,
     mirror_game_logs: Option<bool>,
     mirror_all_categories: Option<bool>,
+    log_udp_telemetry: Option<bool>,
     prefer_virtual_lan: Option<bool>,
+    preferred_cidrs: Option<Vec<String>>,
     unpack_timeout_ms: Option<u64>,
     #[serde(default)]
     cvars: BTreeMap<String, CvarValue>,
@@ -103,7 +113,9 @@ impl Default for Config {
             apply_cvar_overrides: true,
             mirror_game_logs: true,
             mirror_all_categories: false,
+            log_udp_telemetry: true,
             prefer_virtual_lan: true,
+            preferred_cidrs: Vec::new(),
             unpack_timeout_ms: 15_000,
             cvars: default_cvar_overrides(),
         }
@@ -155,8 +167,19 @@ impl Config {
         if let Some(mirror_all) = raw.mirror_all_categories {
             config.mirror_all_categories = mirror_all;
         }
+        if let Some(udp_telemetry) = raw.log_udp_telemetry {
+            config.log_udp_telemetry = udp_telemetry;
+        }
         if let Some(prefer) = raw.prefer_virtual_lan {
             config.prefer_virtual_lan = prefer;
+        }
+        if let Some(cidrs) = raw.preferred_cidrs {
+            let mut parsed = Vec::with_capacity(cidrs.len());
+            for entry in cidrs {
+                let cidr = Ipv4Cidr::parse(&entry).ok_or(ConfigError::InvalidCidr(entry))?;
+                parsed.push(cidr);
+            }
+            config.preferred_cidrs = parsed;
         }
         if let Some(timeout_ms) = raw.unpack_timeout_ms {
             config.unpack_timeout_ms =

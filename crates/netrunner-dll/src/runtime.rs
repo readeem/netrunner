@@ -197,6 +197,8 @@ fn inspect_and_instrument_host(config: &Config) {
             &results,
         );
     }
+
+    crate::net_hooks::install(host_base.cast::<u8>(), image, config);
 }
 
 fn log_probe_xrefs(results: &[AnchorProbe]) {
@@ -602,7 +604,7 @@ fn format_hex(bytes: &[u8]) -> String {
     out
 }
 
-fn log_line(msg: &str) {
+pub(crate) fn log_line(msg: &str) {
     if let Some(lock) = GLOBAL_LOG.get()
         && let Ok(mut logger) = lock.lock()
     {

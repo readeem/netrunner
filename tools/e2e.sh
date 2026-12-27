@@ -36,13 +36,22 @@ if command -v wine >/dev/null 2>&1; then
     printf '%s' "$dir"
   }
 
-  # Case 1: Built-in defaults, real VERSION.dll forwarding, live .text/.rdata Redstone xref probe
+  # Case 1: Built-in defaults, VERSION.dll forwarding, live Redstone xref probe, and IAT hooks
   dir1="$(run_case default)"
   grep -q "netrunner: phase1 initialization complete" "$dir1/netrunner.log"
   grep -q "cvar.configured: RedstoneGlobals.PacketPayloadSize = 1100" "$dir1/netrunner.log"
   grep -q "probe.xref: anchor=RedstoneGlobals.DebugDisableTimeout " "$dir1/netrunner.log"
   grep -q "probe.xref: anchor=RedstoneGlobals.PacketPayloadSize " "$dir1/netrunner.log"
   grep -q "probe.xref: anchor=MR2/LegacyLog " "$dir1/netrunner.log"
+  grep -q "iat.installed: IPHLPAPI.DLL!GetAdaptersInfo" "$dir1/netrunner.log"
+  grep -q "iat.installed: WS2_32.dll!bind" "$dir1/netrunner.log"
+  grep -q "iat.installed: WS2_32.dll!sendto" "$dir1/netrunner.log"
+  grep -q "iat.installed: WS2_32.dll!recvfrom" "$dir1/netrunner.log"
+  grep -q "adapter.seen:" "$dir1/netrunner.log"
+  grep -q "udp.bind: local_port=48881" "$dir1/netrunner.log"
+  grep -q "udp.peer: addr=127.0.0.1:48881 first_seen=tx" "$dir1/netrunner.log"
+  grep -q "udp.max_payload: dir=tx bytes=1100 proxy_mtu_risk=false" "$dir1/netrunner.log"
+  grep -q "udp.max_payload: dir=rx bytes=1100 proxy_mtu_risk=false" "$dir1/netrunner.log"
 
   # Case 2: Custom netrunner.toml overrides log_file and cvars
   dir2="$(run_case custom 'log_file = "custom.log"

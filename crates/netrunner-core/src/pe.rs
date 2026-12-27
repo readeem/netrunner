@@ -139,6 +139,72 @@ impl Section {
     }
 }
 
+/// Locates the IAT thunk table RVA range (`first_thunk_rva`, slot count) for an imported DLL
+/// inside a memory-mapped PE32+ image. Matching DLL names is case-insensitive.
+#[must_use]
+pub fn find_import_iat_slots(image: &[u8], dll_name: &str) -> Option<Vec<(Option<String>, u32)>> {
+    if read_u16(image, 0).ok()? != DOS_MAGIC {
+        return None;
+    }
+    let pe_off = usize::try_from(read_u32(image, 0x3C).ok()?).ok()?;
+    if read_u32(image, pe_off).ok()? != PE_SIGNATURE {
+        return None;
+    }
+    let opt_off = pe_off.checked_add(24)?;
+    if read_u16(image, opt_off).ok()? != PE32_PLUS_MAGIC {
+        return None;
+    }
+    // Import directory entry is DataDirectory[1] at opt_off + 112 + 8.
+    let import_rva = usize::try_from(read_u32(image, opt_off.checked_add(120)?).ok()?).ok()?;
+    if import_rva == 0 {
+        return None;
+    }
+
+    let mut desc_off = import_rva;
+    loop {
+        let orig_first_thunk = read_u32(image, desc_off).ok()?;
+        let name_rva = read_u32(image, desc_off.checked_add(12)?).ok()?;
+        let first_thunk = read_u32(image, desc_off.checked_add(16)?).ok()?;
+        if orig_first_thunk == 0 && name_rva == 0 && first_thunk == 0 {
+            return None;
+        }
+        let dll = read_cstr(image, usize::try_from(name_rva).ok()?)?;
+        if dll.eq_ignore_ascii_case(dll_name) {
+            let mut slots = Vec::new();
+            let lookup_base = if orig_first_thunk != 0 {
+                orig_first_thunk
+            } else {
+                first_thunk
+            };
+            let mut idx: u32 = 0;
+            loop {
+                let lookup_rva = lookup_base.checked_add(idx.checked_mul(8)?)?;
+                let thunk_rva = first_thunk.checked_add(idx.checked_mul(8)?)?;
+                let entry = read_u64(image, usize::try_from(lookup_rva).ok()?)?;
+                if entry == 0 {
+                    break;
+                }
+                let name = if (entry & (1u64 << 63)) != 0 || orig_first_thunk == 0 {
+                    None
+                } else {
+                    let hint_name_off = usize::try_from(entry & 0x7FFF_FFFF).ok()?;
+                    read_cstr(image, hint_name_off.checked_add(2)?)
+                };
+                slots.push((name, thunk_rva));
+                idx = idx.checked_add(1)?;
+            }
+            return Some(slots);
+        }
+        desc_off = desc_off.checked_add(20)?;
+    }
+}
+
+fn read_cstr(bytes: &[u8], offset: usize) -> Option<String> {
+    let tail = bytes.get(offset..offset.saturating_add(256).min(bytes.len()))?;
+    let nul = tail.iter().position(|&b| b == 0)?;
+    String::from_utf8(tail[..nul].to_vec()).ok()
+}
+
 /// Resolves an MSVC x64 `RTTICompleteObjectLocator` type descriptor name from a vtable address.
 #[must_use]
 pub fn parse_rtti_type_name(image: &[u8], image_base: u64, vtable_va: u64) -> Option<String> {

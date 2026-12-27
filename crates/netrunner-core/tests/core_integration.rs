@@ -1,5 +1,8 @@
+use std::net::{Ipv4Addr, SocketAddrV4};
+
 use netrunner_core::config::{Config, ConfigError, CvarValue, MAX_CONFIG_BYTES};
-use netrunner_core::pe::{PeLayout, parse_rtti_type_name};
+use netrunner_core::network::{Ipv4Cidr, TelemetryEvent, UdpTelemetry, rank_adapter};
+use netrunner_core::pe::{PeLayout, find_import_iat_slots, parse_rtti_type_name};
 use netrunner_core::redstone::{CvarKind, UNPACK_PROBES, all_probe_anchors, should_mirror_log};
 use netrunner_core::scanner::{
     decode_cvar_init_site, decode_log_v_from_wrapper, find_next_call_target, find_pattern,
@@ -270,4 +273,89 @@ fn decoders_resolve_saber_cvar_rtti_and_logger_wrapper() {
     assert!(should_mirror_log(2, "network/mesh_host", false));
     assert!(!should_mirror_log(2, "render/shadows", false));
     assert!(should_mirror_log(3, "render/shadows", false));
+}
+
+#[test]
+fn network_ranking_udp_telemetry_and_iat_parsing_work_end_to_end() {
+    // 1. Virtual LAN / Tailnet adapter prioritization
+    let custom_cidrs = vec![Ipv4Cidr::parse("10.77.0.0/16").expect("valid CIDR")];
+    assert_eq!(rank_adapter("10.77.1.2", "Custom Mesh", &custom_cidrs), 0);
+    assert_eq!(rank_adapter("100.88.1.4", "Tailscale Tunnel", &[]), 1);
+    assert_eq!(rank_adapter("10.20.0.5", "WireGuard Tunnel", &[]), 2);
+    assert_eq!(rank_adapter("192.168.1.20", "Intel Ethernet", &[]), 3);
+    assert_eq!(rank_adapter("198.51.100.9", "Public WAN", &[]), 4);
+    assert_eq!(rank_adapter("0.0.0.0", "Disconnected", &[]), 5);
+    assert_eq!(rank_adapter("169.254.1.9", "APIPA", &[]), 5);
+
+    assert!(matches!(
+        Config::parse(r#"preferred_cidrs = ["not-a-cidr"]"#),
+        Err(ConfigError::InvalidCidr(_))
+    ));
+
+    // 2. UDP telemetry tracks bind, peers, proxy MTU risk, rx silence gaps, and periodic summaries
+    let mut telemetry = UdpTelemetry::default();
+    assert_eq!(
+        telemetry.record_bind(48_880),
+        Some(TelemetryEvent::Bound { port: 48_880 })
+    );
+    let peer = SocketAddrV4::new(Ipv4Addr::new(100, 64, 0, 2), 48_880);
+    let ev1 = telemetry.record_send(peer, 1_100, 100);
+    assert!(ev1.contains(&TelemetryEvent::NewPeer {
+        peer,
+        direction: "tx"
+    }));
+    assert!(ev1.contains(&TelemetryEvent::NewMaxPayload {
+        direction: "tx",
+        bytes: 1_100,
+        exceeds_proxy_mtu: false
+    }));
+
+    let ev2 = telemetry.record_recv(peer, 1_264, 200);
+    assert!(ev2.contains(&TelemetryEvent::NewMaxPayload {
+        direction: "rx",
+        bytes: 1_264,
+        exceeds_proxy_mtu: true
+    }));
+
+    let ev3 = telemetry.record_send(peer, 64, 5_500);
+    assert!(
+        ev3.iter()
+            .any(|e| matches!(e, TelemetryEvent::PeerRxGap { gap_ms, .. } if *gap_ms >= 2_500))
+    );
+    assert!(
+        ev3.iter()
+            .any(|e| matches!(e, TelemetryEvent::Summary { peers: 1, .. }))
+    );
+
+    // 3. Synthetic PE32+ import directory parsing (named + ordinal IAT slots)
+    let mut pe = build_synthetic_pe(&[0x90; 16], &[0; 16]);
+    let imp_rva = 0x3000u32;
+    // Set DataDirectory[1] (Import Table) RVA at pe_off(0x80) + 24 + 120 = 0x110
+    pe[0x110..0x114].copy_from_slice(&imp_rva.to_le_bytes());
+    pe[0x114..0x118].copy_from_slice(&40u32.to_le_bytes());
+
+    let lookup_rva = 0x3080u32;
+    let thunk_rva = 0x3100u32;
+    let dll_name_rva = 0x3180u32;
+    let fn_name_rva = 0x31A0u32;
+
+    // Import descriptor 0
+    pe[0x3000..0x3004].copy_from_slice(&lookup_rva.to_le_bytes());
+    pe[0x300C..0x3010].copy_from_slice(&dll_name_rva.to_le_bytes());
+    pe[0x3010..0x3014].copy_from_slice(&thunk_rva.to_le_bytes());
+    pe[0x3180..0x318D].copy_from_slice(b"IPHLPAPI.DLL\0");
+    pe[0x31A0..0x31A2].copy_from_slice(&64u16.to_le_bytes());
+    pe[0x31A2..0x31B2].copy_from_slice(b"GetAdaptersInfo\0");
+    // ILT entry 0: named import; ILT entry 1: ordinal import (#2)
+    pe[0x3080..0x3088].copy_from_slice(&u64::from(fn_name_rva).to_le_bytes());
+    pe[0x3088..0x3090].copy_from_slice(&((1u64 << 63) | 2).to_le_bytes());
+
+    let slots = find_import_iat_slots(&pe, "iphlpapi.dll").expect("found import descriptor");
+    assert_eq!(
+        slots,
+        vec![
+            (Some("GetAdaptersInfo".to_owned()), thunk_rva),
+            (None, thunk_rva + 8),
+        ]
+    );
 }

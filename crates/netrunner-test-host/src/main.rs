@@ -103,10 +103,104 @@ fn win_main() {
         "timed out waiting for version.dll Phase 1 initialization"
     );
 
-    // 4. Report the directory containing the exe/log for caller verification.
+    // 4. Exercise IPHLPAPI!GetAdaptersInfo and WS2_32 UDP calls through the installed IAT hooks.
+    exercise_adapters_info();
+    exercise_udp_loopback();
+
+    // 5. Report the directory containing the exe/log for caller verification.
     let exe = std::env::current_exe().expect("current_exe");
     let dir = exe.parent().map(PathBuf::from).expect("exe parent");
     println!("NETRUNNER_TEST_HOST_OK dir={}", dir.display());
+}
+
+#[cfg(windows)]
+fn exercise_adapters_info() {
+    use windows_sys::Win32::Foundation::ERROR_BUFFER_OVERFLOW;
+    use windows_sys::Win32::NetworkManagement::IpHelper::{GetAdaptersInfo, IP_ADAPTER_INFO};
+
+    let mut size = 0u32;
+    let first = unsafe { GetAdaptersInfo(std::ptr::null_mut(), &raw mut size) };
+    assert!(
+        first == ERROR_BUFFER_OVERFLOW || first == 0,
+        "GetAdaptersInfo size query failed: {first}"
+    );
+    if size > 0 {
+        let mut buf = vec![0u64; (size as usize).div_ceil(8)];
+        let rc =
+            unsafe { GetAdaptersInfo(buf.as_mut_ptr().cast::<IP_ADAPTER_INFO>(), &raw mut size) };
+        assert_eq!(rc, 0, "GetAdaptersInfo call failed: {rc}");
+    }
+}
+
+#[cfg(windows)]
+fn exercise_udp_loopback() {
+    use windows_sys::Win32::Networking::WinSock::{
+        AF_INET, IN_ADDR, IN_ADDR_0, INVALID_SOCKET, IPPROTO_UDP, SOCK_DGRAM, SOCKADDR,
+        SOCKADDR_IN, WSACleanup, WSADATA, WSAStartup, bind, closesocket, recvfrom, sendto, socket,
+    };
+
+    let mut wsa: WSADATA = unsafe { std::mem::zeroed() };
+    assert_eq!(
+        unsafe { WSAStartup(0x0202, &raw mut wsa) },
+        0,
+        "WSAStartup failed"
+    );
+
+    let rx = unsafe { socket(i32::from(AF_INET), SOCK_DGRAM, IPPROTO_UDP) };
+    let tx = unsafe { socket(i32::from(AF_INET), SOCK_DGRAM, IPPROTO_UDP) };
+    assert_ne!(rx, INVALID_SOCKET, "rx socket failed");
+    assert_ne!(tx, INVALID_SOCKET, "tx socket failed");
+
+    let rx_addr = SOCKADDR_IN {
+        sin_family: AF_INET,
+        sin_port: 48_881u16.to_be(),
+        sin_addr: IN_ADDR {
+            S_un: IN_ADDR_0 {
+                S_addr: u32::from_ne_bytes([127, 0, 0, 1]),
+            },
+        },
+        sin_zero: [0; 8],
+    };
+    let addr_len = i32::try_from(std::mem::size_of::<SOCKADDR_IN>()).unwrap();
+    assert_eq!(
+        unsafe { bind(rx, (&raw const rx_addr).cast::<SOCKADDR>(), addr_len) },
+        0,
+        "bind failed"
+    );
+
+    let payload = vec![0x5Au8; 1_100];
+    let sent = unsafe {
+        sendto(
+            tx,
+            payload.as_ptr(),
+            i32::try_from(payload.len()).unwrap(),
+            0,
+            (&raw const rx_addr).cast::<SOCKADDR>(),
+            addr_len,
+        )
+    };
+    assert_eq!(sent, 1_100, "sendto failed");
+
+    let mut recv_buf = vec![0u8; 2048];
+    let mut from_addr: SOCKADDR_IN = unsafe { std::mem::zeroed() };
+    let mut from_len = addr_len;
+    let recvd = unsafe {
+        recvfrom(
+            rx,
+            recv_buf.as_mut_ptr(),
+            i32::try_from(recv_buf.len()).unwrap(),
+            0,
+            (&raw mut from_addr).cast::<SOCKADDR>(),
+            &raw mut from_len,
+        )
+    };
+    assert_eq!(recvd, 1_100, "recvfrom failed");
+
+    unsafe {
+        closesocket(tx);
+        closesocket(rx);
+        WSACleanup();
+    }
 }
 
 #[cfg(windows)]
