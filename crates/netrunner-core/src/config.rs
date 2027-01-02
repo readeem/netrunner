@@ -246,6 +246,14 @@ fn default_cvar_overrides() -> BTreeMap<String, CvarValue> {
     // and IceConnectionTimeoutMs (already 180000 ms).
     BTreeMap::from([
         (
+            "RedstoneChannelManager.CongestionPacketRate".to_owned(),
+            CvarValue::Int(30),
+        ),
+        (
+            "RedstoneChannelManager.CongestionPingMs".to_owned(),
+            CvarValue::Int(800),
+        ),
+        (
             "RedstoneChannelManager.ConnectionDropReceiveTimeout".to_owned(),
             CvarValue::Int(30_000),
         ),
@@ -274,15 +282,32 @@ fn default_cvar_overrides() -> BTreeMap<String, CvarValue> {
             CvarValue::Int(30_000),
         ),
         // Stock 32 pkts/frame allows ~5000 pkt/s runaway storms at ~155 FPS during 3-player joins.
-        // Capping to 4 pkts/frame (~600 pkt/s at 150 FPS) keeps JIP transfers fast while stopping
-        // the Host-to-Player-1 packet flood that kicks Player 1.
+        // Capping to 4 pkts/frame keeps JIP transfers fast while stopping the Host-to-Player-1
+        // packet flood that kicks Player 1.
         (
             "RedstoneDeliveryConnection.MaxPacketsToSendPerFrame".to_owned(),
             CvarValue::Int(4),
         ),
+        // Stock 10 marks packets lost after only ~62 ms of reordering at high FPS; 20 stays
+        // safely within a 32-bit ACK window while covering ~333 ms of reordering at 60 Hz.
+        (
+            "RedstoneDeliveryConnection.PacketSkippedOutoforderThreshold".to_owned(),
+            CvarValue::Int(20),
+        ),
         (
             "RedstoneDeliveryConnection.RetainLostPacketsMs".to_owned(),
             CvarValue::Int(15_000),
+        ),
+        // Stock 100 ms fires false-positive "Channel receive spike" HUD warnings on normal WAN links.
+        (
+            "RedstoneErrorLogging.ErrorChannelInactivityTime".to_owned(),
+            CvarValue::Int(350),
+        ),
+        // Stock 180 sends one packet per frame per peer (~160 pkt/s each at 160 FPS); 60 Hz
+        // matches console/60 FPS smoothness while cutting WAN/TURN packet pressure by ~65%.
+        (
+            "RedstoneGlobals.DesiredPacketRate".to_owned(),
+            CvarValue::Int(60),
         ),
         (
             "RedstoneGlobals.EnableIceKeepAlives".to_owned(),

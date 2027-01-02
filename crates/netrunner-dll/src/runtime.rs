@@ -13,8 +13,8 @@ use netrunner_core::logging::BoundedLogger;
 use netrunner_core::pe::{PeLayout, parse_rtti_type_name};
 use netrunner_core::redstone::{CvarKind, UNPACK_PROBES, all_probe_anchors, should_mirror_log};
 use netrunner_core::scanner::{
-    AnchorProbe, decode_cvar_init_site, decode_log_v_from_wrapper, find_next_call_target,
-    probe_anchors, shannon_entropy, validate_log_b_prologue,
+    AnchorProbe, decode_cvar_init_site, decode_log_v_from_wrapper, find_binary_logger_gate,
+    find_next_call_target, probe_anchors, shannon_entropy, validate_log_b_prologue,
 };
 use windows_sys::Win32::Foundation::HMODULE;
 use windows_sys::Win32::System::LibraryLoader::{
@@ -22,7 +22,7 @@ use windows_sys::Win32::System::LibraryLoader::{
 };
 use windows_sys::Win32::System::Threading::{CreateEventW, GetCurrentProcessId, SetEvent, Sleep};
 
-use crate::hook::InlineHook;
+use crate::hook::{InlineHook, ReturnFalsePatch};
 
 const UNPACK_POLL_MS: u32 = 10;
 
@@ -49,6 +49,11 @@ struct InstalledHook(#[allow(dead_code)] InlineHook);
 unsafe impl Send for InstalledHook {}
 unsafe impl Sync for InstalledHook {}
 
+struct InstalledPatch(#[allow(dead_code)] ReturnFalsePatch);
+// Installed once on the initialization thread and kept alive for the lifetime of the process.
+unsafe impl Send for InstalledPatch {}
+unsafe impl Sync for InstalledPatch {}
+
 struct ManagedCvar {
     name: String,
     obj_ptr: usize,
@@ -68,10 +73,12 @@ static APPLIED_CVARS: OnceLock<Mutex<Vec<ManagedCvar>>> = OnceLock::new();
 static PENDING_CVARS: OnceLock<Mutex<Vec<PendingCvar>>> = OnceLock::new();
 static LOG_HOOK: OnceLock<InstalledHook> = OnceLock::new();
 static LOG_B_HOOK: OnceLock<InstalledHook> = OnceLock::new();
+static BINLOG_GATE_PATCH: OnceLock<InstalledPatch> = OnceLock::new();
 static ORIG_LOG_V: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 static ORIG_LOG_B: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 static VSNPRINTF_FN: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 static MIRROR_ALL_CATEGORIES: AtomicBool = AtomicBool::new(false);
+static BINARY_LOGGER_DISABLED: AtomicBool = AtomicBool::new(false);
 
 thread_local! {
     static IN_LOG_DETOUR: Cell<bool> = const { Cell::new(false) };
@@ -595,10 +602,17 @@ fn install_logger_hook(host_base: *mut u8, text: &[u8], text_rva: u32, probes: &
 
     let log_anchors = [
         "Session DisconnectPeer() called",
+        "Session DisconnectChannel() called",
         "MR2/LegacyLog",
         "NatInfo: type %d",
+        "OnNodeDisconnected:",
+        "JIP node [%d/%d] has been disconnected",
+        "Disconnect client '%u' from mesh network",
+        "Replication time wrapped.",
     ];
     let mut log_v_target: Option<(u32, usize)> = None;
+    let mut log_printf_wrapper_rva: Option<u32> = None;
+    let mut log_printf_sites: Vec<(u32, u32)> = Vec::new();
     let mut binary_log_target: Option<(u32, usize)> = None;
 
     for anchor_name in log_anchors {
@@ -608,15 +622,17 @@ fn install_logger_hook(host_base: *mut u8, text: &[u8], text_rva: u32, probes: &
         for site in &probe.xrefs {
             // Start after the 7-byte LEA instruction so a 0xE8 byte in its displacement is never
             // mistaken for a `call rel32`.
-            let Some((_, call_target)) =
+            let Some((call_rva, call_target)) =
                 find_next_call_target(text, text_rva, site.instruction_rva.wrapping_add(7), 32)
             else {
                 continue;
             };
-            if log_v_target.is_none()
-                && let Some(found) = decode_log_v_from_wrapper(text, text_rva, call_target)
-            {
-                log_v_target = Some(found);
+            if let Some(found) = decode_log_v_from_wrapper(text, text_rva, call_target) {
+                log_printf_sites.push((site.instruction_rva, call_rva));
+                if log_v_target.is_none() {
+                    log_v_target = Some(found);
+                    log_printf_wrapper_rva = Some(call_target);
+                }
             }
             if binary_log_target.is_none()
                 && let Some(found) = validate_log_b_prologue(text, text_rva, call_target)
@@ -626,6 +642,7 @@ fn install_logger_hook(host_base: *mut u8, text: &[u8], text_rva: u32, probes: &
         }
     }
 
+    let mut log_v_installed = false;
     if let Some((log_v_rva, stolen_len)) = log_v_target {
         let target_ptr = unsafe { host_base.add(log_v_rva as usize) };
         let detour_ptr = (detour_log_v as *const ()).cast::<u8>();
@@ -633,6 +650,7 @@ fn install_logger_hook(host_base: *mut u8, text: &[u8], text_rva: u32, probes: &
             unsafe { InlineHook::install(target_ptr, detour_ptr, stolen_len, &ORIG_LOG_V) }
         {
             let _ = LOG_HOOK.set(InstalledHook(hook));
+            log_v_installed = true;
             log_line(&format!(
                 "hook.installed: game log_v rva=0x{log_v_rva:x} stolen={stolen_len}"
             ));
@@ -645,23 +663,81 @@ fn install_logger_hook(host_base: *mut u8, text: &[u8], text_rva: u32, probes: &
         log_line("info: game log_v target did not match expected signature; skipping log_v hook");
     }
 
-    if let Some((binary_log_rva, stolen_len)) = binary_log_target {
-        let target_ptr = unsafe { host_base.add(binary_log_rva as usize) };
-        let detour_ptr = (detour_log_b as *const ()).cast::<u8>();
-        if let Some(hook) =
-            unsafe { InlineHook::install(target_ptr, detour_ptr, stolen_len, &ORIG_LOG_B) }
-        {
-            let _ = LOG_B_HOOK.set(InstalledHook(hook));
-            log_line(&format!(
-                "hook.installed: game log_b rva=0x{binary_log_rva:x} stolen={stolen_len}"
-            ));
+    if log_v_installed {
+        disable_binary_logger_gate(
+            host_base,
+            text,
+            text_rva,
+            &log_printf_sites,
+            log_printf_wrapper_rva,
+            log_v_target.map(|(rva, _)| rva),
+            binary_log_target.map(|(rva, _)| rva),
+        );
+    }
+
+    if !BINARY_LOGGER_DISABLED.load(Ordering::Acquire) {
+        if let Some((binary_log_rva, stolen_len)) = binary_log_target {
+            let target_ptr = unsafe { host_base.add(binary_log_rva as usize) };
+            let detour_ptr = (detour_log_b as *const ()).cast::<u8>();
+            if let Some(hook) =
+                unsafe { InlineHook::install(target_ptr, detour_ptr, stolen_len, &ORIG_LOG_B) }
+            {
+                let _ = LOG_B_HOOK.set(InstalledHook(hook));
+                log_line(&format!(
+                    "hook.installed: game log_b rva=0x{binary_log_rva:x} stolen={stolen_len}"
+                ));
+            } else {
+                log_line(&format!(
+                    "warn: failed to install inline hook on log_b at rva=0x{binary_log_rva:x}"
+                ));
+            }
         } else {
-            log_line(&format!(
-                "warn: failed to install inline hook on log_b at rva=0x{binary_log_rva:x}"
-            ));
+            log_line(
+                "info: game log_b target did not match expected signature; skipping log_b hook",
+            );
         }
+    }
+}
+
+fn disable_binary_logger_gate(
+    host_base: *mut u8,
+    text: &[u8],
+    text_rva: u32,
+    log_printf_sites: &[(u32, u32)],
+    log_printf_wrapper_rva: Option<u32>,
+    log_v_rva: Option<u32>,
+    binary_log_rva: Option<u32>,
+) {
+    let excluded: Vec<u32> = [log_printf_wrapper_rva, log_v_rva, binary_log_rva]
+        .into_iter()
+        .flatten()
+        .collect();
+    let Some(gate_rva) = find_binary_logger_gate(text, text_rva, log_printf_sites, &excluded)
+    else {
+        log_line(&format!(
+            "info: binlog_gate not resolved across {} log_printf sites; falling back to log_b",
+            log_printf_sites.len()
+        ));
+        return;
+    };
+
+    let gate_off = usize::try_from(gate_rva.saturating_sub(text_rva)).unwrap_or(0);
+    let sample_end = gate_off.saturating_add(16).min(text.len());
+    let gate_hex = text.get(gate_off..sample_end).map_or_default(format_hex);
+    let gate_ptr = unsafe { host_base.add(gate_rva as usize) };
+    // Set before patching so the very first redirected `log_v` call skips `orig_log_v`.
+    BINARY_LOGGER_DISABLED.store(true, Ordering::Release);
+    if let Some(patch) = unsafe { ReturnFalsePatch::install(gate_ptr) } {
+        let _ = BINLOG_GATE_PATCH.set(InstalledPatch(patch));
+        log_line(&format!(
+            "hook.installed: game binlog_gate rva=0x{gate_rva:x} sites={} orig={gate_hex}",
+            log_printf_sites.len()
+        ));
     } else {
-        log_line("info: game log_b target did not match expected signature; skipping log_b hook");
+        BINARY_LOGGER_DISABLED.store(false, Ordering::Release);
+        log_line(&format!(
+            "warn: failed to patch binlog_gate at rva=0x{gate_rva:x} orig={gate_hex}; falling back to log_b"
+        ));
     }
 }
 
@@ -688,26 +764,39 @@ unsafe extern "system" fn detour_log_v(
     fmt: *const c_char,
     va_ptr: *const *const c_void,
 ) {
-    let reentrant = IN_LOG_DETOUR.with(|flag| {
-        if flag.get() {
-            true
-        } else {
-            flag.set(true);
-            false
-        }
-    });
+    let mirror_all = MIRROR_ALL_CATEGORIES.load(Ordering::Relaxed);
+    let cat_bytes = if category.is_null() {
+        b"-".as_slice()
+    } else {
+        unsafe { CStr::from_ptr(category).to_bytes() }
+    };
 
-    if !reentrant {
-        let cat_str = unsafe { cstr_lossy(category) };
-        let mirror_all = MIRROR_ALL_CATEGORIES.load(Ordering::Relaxed);
-        if should_mirror_log(level, &cat_str, mirror_all) && !fmt.is_null() && !va_ptr.is_null() {
+    if should_mirror_log(level, cat_bytes, mirror_all) && !fmt.is_null() && !va_ptr.is_null() {
+        let reentrant = IN_LOG_DETOUR.with(|flag| {
+            if flag.get() {
+                true
+            } else {
+                flag.set(true);
+                false
+            }
+        });
+
+        if !reentrant {
+            let cat_str = String::from_utf8_lossy(cat_bytes);
             let formatted = unsafe { format_with_vsnprintf(fmt, *va_ptr) };
             let trimmed = formatted.trim_end_matches(['\r', '\n']);
             if !trimmed.is_empty() {
                 log_line(&format!("game[L{level} {cat_str}] {trimmed}"));
             }
+            IN_LOG_DETOUR.with(|flag| flag.set(false));
         }
-        IN_LOG_DETOUR.with(|flag| flag.set(false));
+    }
+
+    // When netrunner disabled the release binary logger, standard LOG(...) calls pass ctx=NULL
+    // and would not have executed orig_log_v on stock builds; skip forwarding so release text
+    // sinks are neither risked nor flooded.
+    if BINARY_LOGGER_DISABLED.load(Ordering::Acquire) && ctx.is_null() {
+        return;
     }
 
     let orig_ptr = ORIG_LOG_V.load(Ordering::Acquire);
@@ -727,26 +816,32 @@ unsafe extern "system" fn detour_log_b(
     fmt: *const c_char,
     out_record: *mut c_void,
 ) {
-    let reentrant = IN_LOG_DETOUR.with(|flag| {
-        if flag.get() {
-            true
-        } else {
-            flag.set(true);
-            false
-        }
-    });
+    let mirror_all = MIRROR_ALL_CATEGORIES.load(Ordering::Relaxed);
+    let cat_bytes = if category.is_null() {
+        b"-".as_slice()
+    } else {
+        unsafe { CStr::from_ptr(category).to_bytes() }
+    };
 
-    if !reentrant {
-        let cat_str = unsafe { cstr_lossy(category) };
-        let mirror_all = MIRROR_ALL_CATEGORIES.load(Ordering::Relaxed);
-        if should_mirror_log(level, &cat_str, mirror_all) && !fmt.is_null() {
+    if should_mirror_log(level, cat_bytes, mirror_all) && !fmt.is_null() {
+        let reentrant = IN_LOG_DETOUR.with(|flag| {
+            if flag.get() {
+                true
+            } else {
+                flag.set(true);
+                false
+            }
+        });
+
+        if !reentrant {
+            let cat_str = String::from_utf8_lossy(cat_bytes);
             let fmt_str = unsafe { cstr_lossy(fmt) };
             let trimmed = fmt_str.trim_end_matches(['\r', '\n']);
             if !trimmed.is_empty() {
                 log_line(&format!("game.b[L{level} {cat_str}] {trimmed}"));
             }
+            IN_LOG_DETOUR.with(|flag| flag.set(false));
         }
-        IN_LOG_DETOUR.with(|flag| flag.set(false));
     }
 
     let orig_ptr = ORIG_LOG_B.load(Ordering::Acquire);
@@ -775,7 +870,13 @@ unsafe fn format_with_vsnprintf(fmt: *const c_char, va: *const c_void) -> String
     let vsnprintf: FnVsnprintf = unsafe { std::mem::transmute(raw) };
     let mut buf = [0u8; 1024];
     let n = unsafe { vsnprintf(buf.as_mut_ptr().cast::<c_char>(), buf.len() - 1, fmt, va) };
+    buf[buf.len() - 1] = 0;
     if n < 0 {
+        // MSVC `_vsnprintf` returns -1 when truncating while still filling `buf`.
+        let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len() - 1);
+        if end > 0 {
+            return String::from_utf8_lossy(&buf[..end]).into_owned();
+        }
         return unsafe { cstr_lossy(fmt) };
     }
     let len = usize::try_from(n).unwrap_or(0).min(buf.len() - 1);

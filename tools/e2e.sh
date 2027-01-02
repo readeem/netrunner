@@ -33,21 +33,36 @@ if command -v wine >/dev/null 2>&1; then
       echo "case '$name' did not report NETRUNNER_TEST_HOST_OK: $out" >&2
       return 1
     fi
+    printf '%s\n' "$out" > "$dir/host.stdout"
     printf '%s' "$dir"
   }
 
-  # Case 1: Built-in defaults, VERSION.dll forwarding, live Redstone xref probe, and IAT hooks
+  # Case 1: Built-in defaults, VERSION.dll forwarding, live Redstone xref probe, logger redirection, and IAT hooks
   dir1="$(run_case default)"
   grep -q "netrunner: initialization complete" "$dir1/netrunner.log"
   grep -q "cvar.configured: RedstoneGlobals.PacketPayloadSize = 1100" "$dir1/netrunner.log"
   grep -q "probe.xref: anchor=RedstoneGlobals.DebugDisableTimeout " "$dir1/netrunner.log"
   grep -q "probe.xref: anchor=RedstoneGlobals.PacketPayloadSize " "$dir1/netrunner.log"
   grep -q "probe.xref: anchor=MR2/LegacyLog " "$dir1/netrunner.log"
+  grep -q "NETRUNNER_LOGGER_STATS binlog_hits=0 orig_log_v_hits=0" "$dir1/host.stdout"
+  grep -q "hook.installed: game log_v " "$dir1/netrunner.log"
+  grep -q "hook.installed: game binlog_gate " "$dir1/netrunner.log"
+  ! grep -q "hook.installed: game log_b " "$dir1/netrunner.log"
+  grep -q "game\[L3 redstone/session\] Session DisconnectPeer() called for peer peer-1, reason CHANNEL_TIMEOUT" "$dir1/netrunner.log"
+  grep -q "game\[L3 redstone/session\] Session DisconnectPeer() called for peer peer-2, reason REMOTE_CHANNEL_TIMEOUT" "$dir1/netrunner.log"
+  grep -q "game\[L3 network/stun\] NatInfo: type 3, mapped 198.51.100.7:48881" "$dir1/netrunner.log"
+  ! grep -q "network/binlog/packet" "$dir1/netrunner.log"
+  ! grep -q "redstone/transport/socket" "$dir1/netrunner.log"
+  ! grep -q "network/time_sync" "$dir1/netrunner.log"
+  ! grep -q "game/strings" "$dir1/netrunner.log"
   grep -q "iat.installed: IPHLPAPI.DLL!GetAdaptersInfo" "$dir1/netrunner.log"
   grep -q "iat.installed: WS2_32.dll!bind" "$dir1/netrunner.log"
+  grep -q "iat.installed: WS2_32.dll!setsockopt" "$dir1/netrunner.log"
   grep -q "iat.installed: WS2_32.dll!sendto" "$dir1/netrunner.log"
   grep -q "iat.installed: WS2_32.dll!recvfrom" "$dir1/netrunner.log"
   grep -q "adapter.seen:" "$dir1/netrunner.log"
+  grep -q "udp.harden: connreset_disabled=" "$dir1/netrunner.log"
+  grep -q "udp.sockopt: SO_RCVBUF clamped 65536 -> 1048576" "$dir1/netrunner.log"
   grep -q "udp.bind: local_addr=127.0.0.1:48881" "$dir1/netrunner.log"
   grep -q "udp.peer: addr=127.0.0.1:48881 first_seen=tx" "$dir1/netrunner.log"
   grep -q "udp.max_payload: dir=tx bytes=1100 proxy_mtu_risk=false" "$dir1/netrunner.log"
@@ -64,6 +79,7 @@ if command -v wine >/dev/null 2>&1; then
   dir3="$(run_case disabled 'enabled = false')"
   grep -q "disabled by configuration" "$dir3/netrunner.log"
   ! grep -q "probe.summary:" "$dir3/netrunner.log"
+  grep -q "NETRUNNER_LOGGER_STATS binlog_hits=3 " "$dir3/host.stdout"
 
   # Case 4: Malformed / unsafe config fails open with defaults and logs warning
   dir4="$(run_case invalid 'log_file = "../escape.log"')"

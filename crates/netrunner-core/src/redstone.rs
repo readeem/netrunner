@@ -35,23 +35,74 @@ impl CvarKind {
 }
 
 /// Returns true if a game log category/severity should be mirrored when filtering is enabled.
-/// Saber's log levels use L3 for Info and L4/L5 for Warning/Error.
+/// Zero-allocation for hot game-thread detours; suppresses per-packet L1/L2 trace spam,
+/// entity spawn chatter, and non-network engine warnings unless `mirror_all` is set.
 #[must_use]
-pub fn should_mirror_log(level: u32, category: &str, mirror_all: bool) -> bool {
-    if mirror_all || level >= 4 {
+pub fn should_mirror_log(level: u32, category: impl AsRef<[u8]>, mirror_all: bool) -> bool {
+    let category = category.as_ref();
+    if mirror_all {
         return true;
     }
-    let lower = category.to_ascii_lowercase();
-    lower.contains("net")
-        || lower.contains("redstone")
-        || lower.contains("coop")
-        || lower.contains("p2p")
-        || lower.contains("session")
-        || lower.contains("match")
-        || lower.contains("pros")
-        || lower.contains("eos")
-        || lower.contains("hydra")
-        || lower.contains("legacylog")
+    if level <= 1 {
+        return false;
+    }
+    if level == 2 {
+        return is_lifecycle_l2_category(category);
+    }
+    if level == 3 {
+        if contains_ascii_ignore_case(category, b"binlog")
+            || category.eq_ignore_ascii_case(b"network/replication/spawn")
+            || category.eq_ignore_ascii_case(b"network/stun/send")
+        {
+            return false;
+        }
+        return is_coop_category(category);
+    }
+    // L4/L5 (Warning/Error): keep networking, Redstone, matchmaking, Hydra, PROS, EOS,
+    // cross-save, and mod.io errors while dropping noisy asset/localization warnings
+    // (such as thousands of `game/strings` duplicate-id warnings on startup).
+    is_coop_category(category)
+        || contains_ascii_ignore_case(category, b"cross_save")
+        || contains_ascii_ignore_case(category, b"modio")
+}
+
+fn is_coop_category(category: &[u8]) -> bool {
+    const COOP_KEYWORDS: &[&[u8]] = &[
+        b"net",
+        b"redstone",
+        b"coop",
+        b"p2p",
+        b"session",
+        b"match",
+        b"pros",
+        b"eos",
+        b"hydra",
+        b"legacylog",
+    ];
+    COOP_KEYWORDS
+        .iter()
+        .any(|needle| contains_ascii_ignore_case(category, needle))
+}
+
+fn is_lifecycle_l2_category(category: &[u8]) -> bool {
+    const LIFECYCLE_L2: &[&[u8]] = &[
+        b"network/game_client",
+        b"network/game_master",
+        b"network/handshake",
+        b"network/mesh_host",
+    ];
+    LIFECYCLE_L2
+        .iter()
+        .any(|expected| category.eq_ignore_ascii_case(expected))
+}
+
+fn contains_ascii_ignore_case(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return false;
+    }
+    haystack
+        .windows(needle.len())
+        .any(|window| window.eq_ignore_ascii_case(needle))
 }
 
 /// High-signal `.rdata` anchors whose `.text` RIP-relative xrefs only appear after `.text` unpacks.
@@ -71,10 +122,19 @@ pub const PRIORITY_CVARS: &[(&str, bool)] = &[
     ("RedstoneChannelManager.DeathRecoveryTime", true),
     ("RedstoneChannelManager.HeartbeatSendTimeout", true),
     ("RedstoneChannelManager.ConnectAttempts", true),
+    ("RedstoneChannelManager.ConnectIntervals", true),
     ("RedstoneChannelManager.ReconnectAttempts", true),
     ("RedstoneChannelManager.ReconnectIntervals", true),
     ("RedstoneChannelManager.SecureConnectAttempts", true),
     ("RedstoneChannelManager.MaxChannelCount", true),
+    (
+        "RedstoneChannelManager.MinUndesiredConnectionTimeoutMs",
+        true,
+    ),
+    (
+        "RedstoneChannelManager.MaxUndesiredConnectionTimeoutMs",
+        true,
+    ),
     ("RedstoneChannelManager.BandwidthInterval", true),
     ("RedstoneChannelManager.CongestionPingMs", true),
     ("RedstoneChannelManager.CongestionMinTimeMs", true),
@@ -101,6 +161,11 @@ pub const PRIORITY_CVARS: &[(&str, bool)] = &[
         true,
     ),
     ("RedstoneDeliveryConnection.SeqAdvanceRate", true),
+    ("RedstoneErrorLogging.ErrorChannelInactivityTime", true),
+    ("RedstoneErrorLogging.ErrorCodeIndicationTime", true),
+    ("RedstoneErrorLogging.ErrorCodeReportMinPeriod", true),
+    ("RedstoneErrorLogging.ErrorUpdateSpikeTime", true),
+    ("RedstoneErrorLogging.ErrorUpdateSpikeNackModeTime", true),
     ("RedstoneGlobals.DebugDisableTimeout", true),
     ("RedstoneGlobals.DesiredPacketRate", true),
     ("RedstoneGlobals.EnableIceKeepAlives", true),
@@ -112,9 +177,11 @@ pub const PRIORITY_CVARS: &[(&str, bool)] = &[
     ("RedstoneEndpoints.StunDisableNonRelayed", true),
     ("RedstoneEndpoints.StunDisableSemiRelay", true),
     ("RedstoneEndpoints.StunDisableFullRelay", true),
+    ("RedstoneQos.QosInterval", true),
     ("RedstoneReliableQueue.HighPriorityEstimateBandwidth", true),
     ("RedstoneReliableQueue.LowPriorityEstimateBandwidth", true),
     ("RedstoneSanitizing.DisconnectClientDataErrorCount", true),
+    ("Replication.EventLifetimePackets", true),
     ("Hydra5.EnableVerboseLogging", true),
 ];
 

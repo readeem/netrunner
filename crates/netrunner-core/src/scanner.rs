@@ -264,6 +264,161 @@ pub fn validate_log_b_prologue(text: &[u8], text_rva: u32, fn_rva: u32) -> Optio
     (prologue == LOG_B_PROLOGUE).then_some((fn_rva, LOG_B_PROLOGUE.len()))
 }
 
+/// Locates Saber's `is_binary_logger_enabled()` gate across multiple resolved `log_printf` sites.
+///
+/// Each `(inst_rva, call_log_printf_rva)` pair identifies a `LOG(...)` macro's `log_printf` branch.
+/// Immediately before that branch, Saber emits `call is_binary_logger_enabled`, optionally a
+/// non-clobbering guard check, and `test al, al; jne <binary_branch>` jumping past `call log_printf`.
+/// Requires consensus across at least 2 distinct callsites and a recognized function start at the
+/// target RVA so a 3-byte `xor eax, eax; ret` patch can be applied safely without overflowing short
+/// getters.
+#[must_use]
+pub fn find_binary_logger_gate(
+    text: &[u8],
+    text_rva: u32,
+    log_printf_sites: &[(u32, u32)],
+    excluded_targets: &[u32],
+) -> Option<u32> {
+    if log_printf_sites.len() < 2 || text.len() < 16 {
+        return None;
+    }
+
+    let text_end = text_rva.wrapping_add(u32::try_from(text.len()).ok()?);
+    let mut seen_branches: Vec<u32> = Vec::new();
+    let mut votes: HashMap<u32, (usize, usize)> = HashMap::new();
+
+    for &(inst_rva, call_rva) in log_printf_sites {
+        let Some(branch_rva) = find_branch_over_log_printf(text, text_rva, inst_rva, call_rva)
+        else {
+            continue;
+        };
+        if seen_branches.contains(&branch_rva) {
+            continue;
+        }
+        seen_branches.push(branch_rva);
+        let Some(branch_off) = branch_rva
+            .checked_sub(text_rva)
+            .and_then(|d| usize::try_from(d).ok())
+        else {
+            continue;
+        };
+        let Some(scan_end) = branch_off.checked_sub(5) else {
+            continue;
+        };
+        let scan_start = branch_off.saturating_sub(32);
+        let mut seen_at_site = Vec::new();
+        for pos in (scan_start..=scan_end).rev() {
+            if text[pos] != 0xE8 {
+                continue;
+            }
+            let rel =
+                i32::from_le_bytes([text[pos + 1], text[pos + 2], text[pos + 3], text[pos + 4]]);
+            let Ok(pos_u32) = u32::try_from(pos) else {
+                continue;
+            };
+            let site_rva = text_rva.wrapping_add(pos_u32);
+            let target = site_rva.wrapping_add(5).wrapping_add_signed(rel);
+            if target < text_rva
+                || target >= text_end
+                || excluded_targets.contains(&target)
+                || seen_at_site.contains(&target)
+                || !validate_return_false_target(text, text_rva, target)
+            {
+                continue;
+            }
+            seen_at_site.push(target);
+            let is_adjacent = usize::from(pos + 5 == branch_off);
+            let entry = votes.entry(target).or_insert((0, 0));
+            entry.0 += 1;
+            entry.1 += is_adjacent;
+        }
+    }
+
+    votes
+        .into_iter()
+        .filter(|&(_, (sites, _))| sites >= 2)
+        .max_by_key(|&(target, (sites, adjacent))| (sites, adjacent, std::cmp::Reverse(target)))
+        .map(|(target, _)| target)
+}
+
+/// Validates that `fn_rva` begins with a recognized x64 function start that can be safely
+/// patched with 3 bytes (`31 C0 C3`: `xor eax, eax; ret`).
+#[must_use]
+pub fn validate_return_false_target(text: &[u8], text_rva: u32, fn_rva: u32) -> bool {
+    let Some(off) = fn_rva
+        .checked_sub(text_rva)
+        .and_then(|d| usize::try_from(d).ok())
+    else {
+        return false;
+    };
+    let Some(b) = text.get(off..) else {
+        return false;
+    };
+    // Recognized getters and MSVC x64 prologues whose first instruction is >= 3 bytes
+    // (or `mov al, 1; ret` where byte 2 is already `ret`, or `push reg; sub rsp, imm8`).
+    (b.len() >= 6 && (b.starts_with(&[0x8A, 0x05]) || b.starts_with(&[0x8B, 0x05])))
+        || (b.len() >= 7
+            && (b.starts_with(&[0x0F, 0xB6, 0x05])
+                || b.starts_with(&[0x80, 0x3D])
+                || b.starts_with(&[0x83, 0x3D])
+                || b.starts_with(&[0x48, 0x8B, 0x05])
+                || b.starts_with(&[0x48, 0x81, 0xEC])))
+        || (b.len() >= 8 && b.starts_with(&[0x48, 0x83, 0x3D]))
+        || (b.len() >= 4 && b.starts_with(&[0x48, 0x83, 0xEC]))
+        || (b.len() >= 5
+            && (b.starts_with(&[0x48, 0x89, 0x5C, 0x24])
+                || b.starts_with(&[0x48, 0x89, 0x4C, 0x24])))
+        || b.starts_with(&[0xB0, 0x01, 0xC3])
+        || (b.len() >= 6 && b[0] == 0xB8 && b[5] == 0xC3)
+        || (b.len() >= 5
+            && matches!(b[0], 0x53 | 0x55 | 0x56 | 0x57)
+            && b[1..4] == [0x48, 0x83, 0xEC])
+        || (b.len() >= 6
+            && b[0] == 0x40
+            && matches!(b[1], 0x53 | 0x55 | 0x56 | 0x57)
+            && b[2..5] == [0x48, 0x83, 0xEC])
+}
+
+fn find_branch_over_log_printf(
+    text: &[u8],
+    text_rva: u32,
+    inst_rva: u32,
+    call_rva: u32,
+) -> Option<u32> {
+    let inst_off = usize::try_from(inst_rva.checked_sub(text_rva)?).ok()?;
+    let min_target = call_rva.wrapping_add(5);
+    let max_target = call_rva.wrapping_add(160);
+    let scan_start = inst_off.saturating_sub(128);
+
+    for pos in (scan_start..inst_off).rev() {
+        let Some(slice) = text.get(pos..inst_off) else {
+            continue;
+        };
+        let target = if slice.len() >= 4 && slice[0] == 0x84 && slice[1] == 0xC0 && slice[2] == 0x75
+        {
+            let disp = i32::from(slice[3].cast_signed());
+            let next_rip = text_rva.wrapping_add(u32::try_from(pos + 4).ok()?);
+            next_rip.wrapping_add_signed(disp)
+        } else if slice.len() >= 8
+            && slice[0] == 0x84
+            && slice[1] == 0xC0
+            && slice[2] == 0x0F
+            && slice[3] == 0x85
+        {
+            let disp = i32::from_le_bytes([slice[4], slice[5], slice[6], slice[7]]);
+            let next_rip = text_rva.wrapping_add(u32::try_from(pos + 8).ok()?);
+            next_rip.wrapping_add_signed(disp)
+        } else {
+            continue;
+        };
+
+        if target > min_target && target <= max_target {
+            return Some(text_rva.wrapping_add(u32::try_from(pos).ok()?));
+        }
+    }
+    None
+}
+
 /// Computes Shannon entropy in bits/byte over a byte sample (encrypted `.text` is ~7.99; x64 code is ~6.0-6.7).
 #[must_use]
 #[allow(clippy::cast_precision_loss)]

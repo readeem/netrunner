@@ -8,17 +8,37 @@ use netrunner_core::config::Config;
 use netrunner_core::network::{Ipv4Cidr, UdpTelemetry, rank_adapter};
 use windows_sys::Win32::NetworkManagement::IpHelper::IP_ADAPTER_INFO;
 use windows_sys::Win32::Networking::WinSock::{
-    AF_INET, LPWSAOVERLAPPED_COMPLETION_ROUTINE, SOCKADDR, SOCKADDR_IN, SOCKET, WSABUF,
+    AF_INET, LPWSAOVERLAPPED_COMPLETION_ROUTINE, SO_RCVBUF, SO_SNDBUF, SO_TYPE, SOCK_DGRAM,
+    SOCKADDR, SOCKADDR_IN, SOCKET, SOL_SOCKET, WSABUF,
 };
 use windows_sys::Win32::System::IO::OVERLAPPED;
+use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
 
 use crate::iat::install_iat_hook;
 use crate::runtime::{ensure_cvar_overrides, log_line};
 
 const MAX_ADAPTERS: usize = 64;
+// Winsock2 SIO_UDP_CONNRESET = IOC_IN | IOC_VENDOR | 12: prevents ICMP Port Unreachable from
+// one dead/unreachable peer from failing recvfrom() with WSAECONNRESET on a shared UDP socket.
+const SIO_UDP_CONNRESET: u32 = 0x9800_000C;
+const MIN_UDP_RCVBUF: i32 = 1_048_576;
+const MIN_UDP_SNDBUF: i32 = 262_144;
 
 type FnGetAdaptersInfo = unsafe extern "system" fn(*mut IP_ADAPTER_INFO, *mut u32) -> u32;
 type FnBind = unsafe extern "system" fn(SOCKET, *const SOCKADDR, c_int) -> c_int;
+type FnGetSockOpt = unsafe extern "system" fn(SOCKET, c_int, c_int, *mut u8, *mut c_int) -> c_int;
+type FnSetSockOpt = unsafe extern "system" fn(SOCKET, c_int, c_int, *const u8, c_int) -> c_int;
+type FnWsaIoctl = unsafe extern "system" fn(
+    SOCKET,
+    u32,
+    *const c_void,
+    u32,
+    *mut c_void,
+    u32,
+    *mut u32,
+    *mut OVERLAPPED,
+    LPWSAOVERLAPPED_COMPLETION_ROUTINE,
+) -> c_int;
 type FnSendTo =
     unsafe extern "system" fn(SOCKET, *const u8, c_int, c_int, *const SOCKADDR, c_int) -> c_int;
 type FnRecvFrom =
@@ -48,12 +68,17 @@ type FnWsaRecvFrom = unsafe extern "system" fn(
 
 static PREFER_VIRTUAL_LAN: AtomicBool = AtomicBool::new(false);
 static LOG_UDP_TELEMETRY: AtomicBool = AtomicBool::new(false);
+static HARDEN_UDP_SOCKETS: AtomicBool = AtomicBool::new(false);
 static PREFERRED_CIDRS: OnceLock<Vec<Ipv4Cidr>> = OnceLock::new();
 static START_TIME: OnceLock<Instant> = OnceLock::new();
 static TELEMETRY: OnceLock<Mutex<UdpTelemetry>> = OnceLock::new();
 
 static ORIG_GET_ADAPTERS_INFO: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 static ORIG_BIND: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+static ORIG_SETSOCKOPT: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+static RAW_GETSOCKOPT: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+static RAW_SETSOCKOPT: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+static RAW_WSAIOCTL: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 static ORIG_SENDTO: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 static ORIG_RECVFROM: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 static ORIG_WSA_SENDTO: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
@@ -62,9 +87,14 @@ static ORIG_WSA_RECVFROM: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut(
 pub fn install(host_base: *mut u8, image: &[u8], config: &Config) {
     PREFER_VIRTUAL_LAN.store(config.prefer_virtual_lan, Ordering::Relaxed);
     LOG_UDP_TELEMETRY.store(config.log_udp_telemetry, Ordering::Relaxed);
+    HARDEN_UDP_SOCKETS.store(config.apply_cvar_overrides, Ordering::Relaxed);
     let _ = PREFERRED_CIDRS.set(config.preferred_cidrs.clone());
     let _ = START_TIME.set(Instant::now());
     let _ = TELEMETRY.set(Mutex::new(UdpTelemetry::default()));
+
+    if config.apply_cvar_overrides {
+        resolve_ws2_helpers();
+    }
 
     if config.apply_cvar_overrides || config.prefer_virtual_lan || config.log_udp_telemetry {
         install_one(
@@ -85,6 +115,17 @@ pub fn install(host_base: *mut u8, image: &[u8], config: &Config) {
             "bind",
             (detour_bind as *const ()).cast::<c_void>(),
             &ORIG_BIND,
+        );
+    }
+
+    if config.apply_cvar_overrides {
+        install_one(
+            host_base,
+            image,
+            "WS2_32.dll",
+            "setsockopt",
+            (detour_setsockopt as *const ()).cast::<c_void>(),
+            &ORIG_SETSOCKOPT,
         );
     }
 
@@ -210,16 +251,166 @@ unsafe extern "system" fn detour_bind(s: SOCKET, name: *const SOCKADDR, namelen:
     }
     let orig: FnBind = unsafe { std::mem::transmute(orig_ptr) };
     let ret = unsafe { orig(s, name, namelen) };
-    if ret == 0
-        && LOG_UDP_TELEMETRY.load(Ordering::Relaxed)
-        && let Some(addr) = unsafe { sockaddr_ipv4(name, namelen) }
-        && let Some(lock) = TELEMETRY.get()
-        && let Ok(mut telemetry) = lock.lock()
-        && let Some(ev) = telemetry.record_bind(addr)
-    {
-        log_line(&ev.to_string());
+    if ret == 0 {
+        if HARDEN_UDP_SOCKETS.load(Ordering::Relaxed) {
+            unsafe {
+                harden_udp_socket(s);
+            }
+        }
+        if LOG_UDP_TELEMETRY.load(Ordering::Relaxed)
+            && let Some(addr) = unsafe { sockaddr_ipv4(name, namelen) }
+            && let Some(lock) = TELEMETRY.get()
+            && let Ok(mut telemetry) = lock.lock()
+            && let Some(ev) = telemetry.record_bind(addr)
+        {
+            log_line(&ev.to_string());
+        }
     }
     ret
+}
+
+unsafe extern "system" fn detour_setsockopt(
+    s: SOCKET,
+    level: c_int,
+    optname: c_int,
+    optval: *const u8,
+    optlen: c_int,
+) -> c_int {
+    let orig_ptr = ORIG_SETSOCKOPT.load(Ordering::Acquire);
+    if orig_ptr.is_null() {
+        return -1;
+    }
+    let orig: FnSetSockOpt = unsafe { std::mem::transmute(orig_ptr) };
+    if HARDEN_UDP_SOCKETS.load(Ordering::Relaxed)
+        && level == SOL_SOCKET
+        && (optname == SO_RCVBUF || optname == SO_SNDBUF)
+        && optlen == 4
+        && !optval.is_null()
+        && unsafe { is_udp_socket(s) }
+    {
+        let requested = unsafe { optval.cast::<i32>().read_unaligned() };
+        let floor = if optname == SO_RCVBUF {
+            MIN_UDP_RCVBUF
+        } else {
+            MIN_UDP_SNDBUF
+        };
+        if requested > 0 && requested < floor {
+            let clamped_ret =
+                unsafe { orig(s, level, optname, (&raw const floor).cast::<u8>(), optlen) };
+            if clamped_ret == 0 {
+                let label = if optname == SO_RCVBUF {
+                    "SO_RCVBUF"
+                } else {
+                    "SO_SNDBUF"
+                };
+                log_line(&format!(
+                    "udp.sockopt: {label} clamped {requested} -> {floor}"
+                ));
+                return 0;
+            }
+        }
+    }
+    unsafe { orig(s, level, optname, optval, optlen) }
+}
+
+fn resolve_ws2_helpers() {
+    let module = unsafe { GetModuleHandleA(c"ws2_32.dll".as_ptr().cast::<u8>()) };
+    if module.is_null() {
+        return;
+    }
+    if let Some(p) = unsafe { GetProcAddress(module, c"getsockopt".as_ptr().cast::<u8>()) } {
+        RAW_GETSOCKOPT.store(p as *const () as *mut c_void, Ordering::Release);
+    }
+    if let Some(p) = unsafe { GetProcAddress(module, c"setsockopt".as_ptr().cast::<u8>()) } {
+        RAW_SETSOCKOPT.store(p as *const () as *mut c_void, Ordering::Release);
+    }
+    if let Some(p) = unsafe { GetProcAddress(module, c"WSAIoctl".as_ptr().cast::<u8>()) } {
+        RAW_WSAIOCTL.store(p as *const () as *mut c_void, Ordering::Release);
+    }
+}
+
+unsafe fn is_udp_socket(s: SOCKET) -> bool {
+    unsafe { get_socket_int_opt(s, SO_TYPE) == Some(SOCK_DGRAM) }
+}
+
+unsafe fn get_socket_int_opt(s: SOCKET, optname: c_int) -> Option<i32> {
+    let raw = RAW_GETSOCKOPT.load(Ordering::Acquire);
+    if raw.is_null() {
+        return None;
+    }
+    let getsockopt: FnGetSockOpt = unsafe { std::mem::transmute(raw) };
+    let mut val = 0i32;
+    let mut len = 4i32;
+    let rc = unsafe {
+        getsockopt(
+            s,
+            SOL_SOCKET,
+            optname,
+            (&raw mut val).cast::<u8>(),
+            &raw mut len,
+        )
+    };
+    (rc == 0).then_some(val)
+}
+
+unsafe fn set_socket_int_opt(s: SOCKET, optname: c_int, val: i32) -> bool {
+    let raw = {
+        let orig = ORIG_SETSOCKOPT.load(Ordering::Acquire);
+        if orig.is_null() {
+            RAW_SETSOCKOPT.load(Ordering::Acquire)
+        } else {
+            orig
+        }
+    };
+    if raw.is_null() {
+        return false;
+    }
+    let setsockopt: FnSetSockOpt = unsafe { std::mem::transmute(raw) };
+    unsafe { setsockopt(s, SOL_SOCKET, optname, (&raw const val).cast::<u8>(), 4) == 0 }
+}
+
+unsafe fn harden_udp_socket(s: SOCKET) {
+    if !unsafe { is_udp_socket(s) } {
+        return;
+    }
+
+    let mut connreset_disabled = false;
+    let ioctl_ptr = RAW_WSAIOCTL.load(Ordering::Acquire);
+    if !ioctl_ptr.is_null() {
+        let wsa_ioctl: FnWsaIoctl = unsafe { std::mem::transmute(ioctl_ptr) };
+        let disable: i32 = 0;
+        let mut bytes_returned = 0u32;
+        let rc = unsafe {
+            wsa_ioctl(
+                s,
+                SIO_UDP_CONNRESET,
+                (&raw const disable).cast::<c_void>(),
+                4,
+                std::ptr::null_mut(),
+                0,
+                &raw mut bytes_returned,
+                std::ptr::null_mut(),
+                None,
+            )
+        };
+        connreset_disabled = rc == 0;
+    }
+
+    let before_rcv = unsafe { get_socket_int_opt(s, SO_RCVBUF) }.unwrap_or(0);
+    if before_rcv < MIN_UDP_RCVBUF {
+        let _ = unsafe { set_socket_int_opt(s, SO_RCVBUF, MIN_UDP_RCVBUF) };
+    }
+    let after_rcv = unsafe { get_socket_int_opt(s, SO_RCVBUF) }.unwrap_or(before_rcv);
+
+    let before_snd = unsafe { get_socket_int_opt(s, SO_SNDBUF) }.unwrap_or(0);
+    if before_snd < MIN_UDP_SNDBUF {
+        let _ = unsafe { set_socket_int_opt(s, SO_SNDBUF, MIN_UDP_SNDBUF) };
+    }
+    let after_snd = unsafe { get_socket_int_opt(s, SO_SNDBUF) }.unwrap_or(before_snd);
+
+    log_line(&format!(
+        "udp.harden: connreset_disabled={connreset_disabled} rcvbuf={before_rcv}->{after_rcv} sndbuf={before_snd}->{after_snd}"
+    ));
 }
 
 unsafe extern "system" fn detour_sendto(

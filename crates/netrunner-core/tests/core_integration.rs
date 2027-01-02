@@ -12,8 +12,9 @@ use netrunner_core::network::{Ipv4Cidr, TelemetryEvent, UdpTelemetry, rank_adapt
 use netrunner_core::pe::{PeLayout, find_import_iat_slots, parse_rtti_type_name};
 use netrunner_core::redstone::{CvarKind, UNPACK_PROBES, all_probe_anchors, should_mirror_log};
 use netrunner_core::scanner::{
-    decode_cvar_init_site, decode_log_v_from_wrapper, find_next_call_target, probe_anchors,
-    shannon_entropy, validate_log_b_prologue,
+    decode_cvar_init_site, decode_log_v_from_wrapper, find_binary_logger_gate,
+    find_next_call_target, probe_anchors, shannon_entropy, validate_log_b_prologue,
+    validate_return_false_target,
 };
 
 fn build_synthetic_pe(text: &[u8], rdata: &[u8]) -> Vec<u8> {
@@ -90,6 +91,34 @@ fn config_merges_overrides_and_rejects_untrusted_inputs() {
     assert_eq!(
         defaults.cvars.get("RedstoneGlobals.PacketPayloadSize"),
         Some(&CvarValue::Int(1_100))
+    );
+    assert_eq!(
+        defaults.cvars.get("RedstoneGlobals.DesiredPacketRate"),
+        Some(&CvarValue::Int(60))
+    );
+    assert_eq!(
+        defaults
+            .cvars
+            .get("RedstoneChannelManager.CongestionPingMs"),
+        Some(&CvarValue::Int(800))
+    );
+    assert_eq!(
+        defaults
+            .cvars
+            .get("RedstoneChannelManager.CongestionPacketRate"),
+        Some(&CvarValue::Int(30))
+    );
+    assert_eq!(
+        defaults
+            .cvars
+            .get("RedstoneDeliveryConnection.PacketSkippedOutoforderThreshold"),
+        Some(&CvarValue::Int(20))
+    );
+    assert_eq!(
+        defaults
+            .cvars
+            .get("RedstoneErrorLogging.ErrorChannelInactivityTime"),
+        Some(&CvarValue::Int(350))
     );
 
     let custom = Config::parse(
@@ -299,9 +328,129 @@ fn decoders_resolve_saber_cvar_rtti_and_logger_wrapper() {
     let rtti = parse_rtti_type_name(&image, image_base, image_base + u64::from(vtable_rva))
         .expect("parse synthetic RTTI");
     assert_eq!(CvarKind::from_rtti_name(&rtti), Some(CvarKind::Int32));
+    assert!(!should_mirror_log(1, "network/binlog/packet", false));
+    assert!(!should_mirror_log(2, "redstone/transport/socket", false));
+    assert!(!should_mirror_log(2, "redstone/connection/debug", false));
+    assert!(!should_mirror_log(2, "network/time_sync", false));
+    assert!(!should_mirror_log(2, "network/replication", false));
     assert!(should_mirror_log(2, "network/mesh_host", false));
+    assert!(should_mirror_log(2, "network/game_client", false));
+    assert!(should_mirror_log(3, "redstone/qos", false));
+    assert!(should_mirror_log(3, "hydra_mm/game_session", false));
+    assert!(!should_mirror_log(3, "network/binlog/custom", false));
+    assert!(!should_mirror_log(3, "network/replication/spawn", false));
+    assert!(!should_mirror_log(3, "network/stun/send", false));
     assert!(!should_mirror_log(3, "render/shadows", false));
-    assert!(should_mirror_log(4, "render/shadows", false));
+    assert!(!should_mirror_log(4, "game/strings", false));
+    assert!(!should_mirror_log(5, "render/texture", false));
+    assert!(should_mirror_log(4, "redstone/channel_manager", false));
+    assert!(should_mirror_log(5, "cross_save", false));
+    assert!(should_mirror_log(4, "mr2/modio/steam", false));
+    assert!(should_mirror_log(1, b"network/binlog/packet", true));
+    assert!(should_mirror_log(4, b"game/strings", true));
+}
+
+#[test]
+fn scanner_resolves_binary_logger_gate_across_multiple_log_sites() {
+    let text_rva = 0x1000u32;
+    let mut gate_text = vec![0x90u8; 0x300];
+    let gate_rva = text_rva + 0x10;
+    // `movzx eax, byte ptr [rip + 0x100]; ret` (8-byte short getter)
+    gate_text[0x10..0x18].copy_from_slice(&[0x0F, 0xB6, 0x05, 0x00, 0x01, 0x00, 0x00, 0xC3]);
+    assert!(validate_return_false_target(&gate_text, text_rva, gate_rva));
+    // `mov al, byte ptr [rip + 0x1cc]; ret` has 0xCC in disp32 and must still validate.
+    gate_text[0x30..0x37].copy_from_slice(&[0x8A, 0x05, 0xCC, 0x01, 0x00, 0x00, 0xC3]);
+    assert!(validate_return_false_target(
+        &gate_text,
+        text_rva,
+        text_rva + 0x30
+    ));
+    assert!(!validate_return_false_target(
+        &gate_text,
+        text_rva,
+        text_rva + 0x20
+    ));
+
+    let fake_wrapper_rva = text_rva + 0x180;
+    // Site 1 at text+0x50: `call gate; test al, al; jne +0x20; <lea at +0x59>; call wrapper`
+    let first_gate_call = text_rva + 0x50;
+    let first_gate_disp =
+        i32::try_from(i64::from(gate_rva) - i64::from(first_gate_call + 5)).unwrap();
+    gate_text[0x50] = 0xE8;
+    gate_text[0x51..0x55].copy_from_slice(&first_gate_disp.to_le_bytes());
+    gate_text[0x55..0x59].copy_from_slice(&[0x84, 0xC0, 0x75, 0x20]); // target = text+0x79
+    let first_lea_rva = text_rva + 0x59;
+    let first_wrap_call = text_rva + 0x6A;
+    let first_wrap_disp =
+        i32::try_from(i64::from(fake_wrapper_rva) - i64::from(first_wrap_call + 5)).unwrap();
+    gate_text[0x6A] = 0xE8;
+    gate_text[0x6B..0x6F].copy_from_slice(&first_wrap_disp.to_le_bytes());
+
+    // Site 2 at text+0xC0: `call gate; je +0x14c; test al, al; jne +0x24; <lea at +0xCF>; call wrapper`
+    let second_gate_call = text_rva + 0xC0;
+    let second_gate_disp =
+        i32::try_from(i64::from(gate_rva) - i64::from(second_gate_call + 5)).unwrap();
+    gate_text[0xC0] = 0xE8;
+    gate_text[0xC1..0xC5].copy_from_slice(&second_gate_disp.to_le_bytes());
+    gate_text[0xC5..0xCB].copy_from_slice(&[0x0F, 0x84, 0x4C, 0x01, 0x00, 0x00]);
+    gate_text[0xCB..0xCF].copy_from_slice(&[0x84, 0xC0, 0x75, 0x24]); // target = text+0xF3
+    let second_lea_rva = text_rva + 0xCF;
+    let second_wrap_call = text_rva + 0xE0;
+    let second_wrap_disp =
+        i32::try_from(i64::from(fake_wrapper_rva) - i64::from(second_wrap_call + 5)).unwrap();
+    gate_text[0xE0] = 0xE8;
+    gate_text[0xE1..0xE5].copy_from_slice(&second_wrap_disp.to_le_bytes());
+
+    let resolved_gate = find_binary_logger_gate(
+        &gate_text,
+        text_rva,
+        &[
+            (first_lea_rva, first_wrap_call),
+            (second_lea_rva, second_wrap_call),
+        ],
+        &[fake_wrapper_rva],
+    );
+    assert_eq!(resolved_gate, Some(gate_rva));
+    // Single site (even if duplicated in input) must fail open (requires >= 2 distinct sites).
+    assert_eq!(
+        find_binary_logger_gate(
+            &gate_text,
+            text_rva,
+            &[(first_lea_rva, first_wrap_call)],
+            &[fake_wrapper_rva],
+        ),
+        None
+    );
+    assert_eq!(
+        find_binary_logger_gate(
+            &gate_text,
+            text_rva,
+            &[
+                (first_lea_rva, first_wrap_call),
+                (first_lea_rva, first_wrap_call),
+            ],
+            &[fake_wrapper_rva],
+        ),
+        None
+    );
+
+    // A branch located within the first 5 bytes of `.text` cannot have a non-overlapping
+    // preceding `call rel32` and must be skipped cleanly.
+    let mut tiny_text = vec![0x90u8; 0x60];
+    tiny_text[0] = 0xE8;
+    tiny_text[2..6].copy_from_slice(&[0x84, 0xC0, 0x75, 0x10]);
+    assert_eq!(
+        find_binary_logger_gate(
+            &tiny_text,
+            text_rva,
+            &[
+                (text_rva + 6, text_rva + 0x0C),
+                (text_rva + 6, text_rva + 0x0C)
+            ],
+            &[],
+        ),
+        None
+    );
 }
 
 #[test]

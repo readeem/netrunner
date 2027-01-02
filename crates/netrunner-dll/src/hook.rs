@@ -18,6 +18,7 @@ use windows_sys::Win32::System::Threading::{
 };
 
 const JMP_ABS_LEN: usize = 14;
+const RETURN_FALSE_PATCH: [u8; 3] = [0x31, 0xC0, 0xC3]; // xor eax, eax; ret
 // CONTEXT_AMD64 (0x0010_0000) | CONTEXT_CONTROL (0x0000_0001)
 const CONTEXT_CONTROL_AMD64: u32 = 0x0010_0001;
 
@@ -179,6 +180,119 @@ impl Drop for InlineHook {
     }
 }
 
+/// Minimal 3-byte x86-64 patch (`xor eax, eax; ret`) for short boolean getter functions
+/// that cannot fit a 14-byte inline detour.
+pub struct ReturnFalsePatch {
+    target: *mut u8,
+    original: [u8; 3],
+}
+
+impl ReturnFalsePatch {
+    /// Suspends sibling threads, ensures no thread is executing inside the overwritten
+    /// interior bytes, patches `target` to `xor eax, eax; ret`, and flushes the icache.
+    ///
+    /// # Safety
+    /// `target` must point to the start of a valid executable x86-64 function of at least
+    /// 3 bytes whose caller expects a boolean/zeroable return in `eax`/`al`.
+    pub unsafe fn install(target: *mut u8) -> Option<Self> {
+        if target.is_null() {
+            return None;
+        }
+        unsafe {
+            let suspended = SuspendedThreads::suspend_siblings();
+            let mut original = [0u8; 3];
+            std::ptr::copy_nonoverlapping(target, original.as_mut_ptr(), 3);
+
+            // Abort cleanly if any sibling thread is paused mid-range on an interior byte
+            // that would not remain identical (`0xC3` at +2 stays `ret`).
+            let start = target as usize as u64;
+            let unsafe_end = if original[2] == 0xC3 {
+                start.saturating_add(2)
+            } else {
+                start.saturating_add(3)
+            };
+            if suspended.any_rip_in_range(start.saturating_add(1), unsafe_end) {
+                return None;
+            }
+
+            let mut old_prot = 0u32;
+            if VirtualProtect(
+                target.cast::<c_void>(),
+                RETURN_FALSE_PATCH.len(),
+                PAGE_EXECUTE_READWRITE,
+                &raw mut old_prot,
+            ) == 0
+            {
+                return None;
+            }
+            std::ptr::copy_nonoverlapping(
+                RETURN_FALSE_PATCH.as_ptr(),
+                target,
+                RETURN_FALSE_PATCH.len(),
+            );
+            let mut unused_prot = 0u32;
+            VirtualProtect(
+                target.cast::<c_void>(),
+                RETURN_FALSE_PATCH.len(),
+                old_prot,
+                &raw mut unused_prot,
+            );
+            FlushInstructionCache(
+                GetCurrentProcess(),
+                target.cast::<c_void>(),
+                RETURN_FALSE_PATCH.len(),
+            );
+            drop(suspended);
+
+            Some(Self { target, original })
+        }
+    }
+}
+
+impl Drop for ReturnFalsePatch {
+    fn drop(&mut self) {
+        unsafe {
+            let suspended = SuspendedThreads::suspend_siblings();
+            let start = self.target as usize as u64;
+            let unsafe_end = if self.original[2] == 0xC3 {
+                start.saturating_add(2)
+            } else {
+                start.saturating_add(3)
+            };
+            if suspended.any_rip_in_range(start.saturating_add(1), unsafe_end) {
+                return;
+            }
+            let mut old_prot = 0u32;
+            if VirtualProtect(
+                self.target.cast::<c_void>(),
+                self.original.len(),
+                PAGE_EXECUTE_READWRITE,
+                &raw mut old_prot,
+            ) != 0
+            {
+                std::ptr::copy_nonoverlapping(
+                    self.original.as_ptr(),
+                    self.target,
+                    self.original.len(),
+                );
+                let mut unused_prot = 0u32;
+                VirtualProtect(
+                    self.target.cast::<c_void>(),
+                    self.original.len(),
+                    old_prot,
+                    &raw mut unused_prot,
+                );
+                FlushInstructionCache(
+                    GetCurrentProcess(),
+                    self.target.cast::<c_void>(),
+                    self.original.len(),
+                );
+            }
+            drop(suspended);
+        }
+    }
+}
+
 struct SuspendedThreads {
     handles: Vec<HANDLE>,
 }
@@ -224,6 +338,23 @@ impl SuspendedThreads {
             CloseHandle(snapshot);
         }
         Self { handles }
+    }
+
+    unsafe fn any_rip_in_range(&self, start: u64, end: u64) -> bool {
+        if start >= end {
+            return false;
+        }
+        for &handle in &self.handles {
+            let mut ctx: AlignedContext = unsafe { std::mem::zeroed() };
+            ctx.0.ContextFlags = CONTEXT_CONTROL_AMD64;
+            if unsafe { GetThreadContext(handle, &raw mut ctx.0) } != 0
+                && ctx.0.Rip >= start
+                && ctx.0.Rip < end
+            {
+                return true;
+            }
+        }
+        false
     }
 
     unsafe fn relocate_rip(&self, from_start: u64, to_start: u64, len: usize) {

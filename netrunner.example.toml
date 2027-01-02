@@ -21,6 +21,8 @@ preferred_cidrs = []
 unpack_timeout_ms = 15000
 
 [cvars]
+"RedstoneChannelManager.CongestionPacketRate" = 30
+"RedstoneChannelManager.CongestionPingMs" = 800
 "RedstoneChannelManager.ConnectionDropReceiveTimeout" = 30000
 "RedstoneChannelManager.ConnectionDropMinActiveTime" = 30000
 "RedstoneChannelManager.DeathRecoveryTime" = 30000
@@ -30,7 +32,11 @@ unpack_timeout_ms = 15000
 "RedstoneDeliveryChannel.EstablishTimeoutMs" = 30000
 # Stock 32 allows ~5000 pkt/s join storms at high FPS; try 6 or 8 if 4-player driving feels stiff.
 "RedstoneDeliveryConnection.MaxPacketsToSendPerFrame" = 4
+"RedstoneDeliveryConnection.PacketSkippedOutoforderThreshold" = 20
 "RedstoneDeliveryConnection.RetainLostPacketsMs" = 15000
+"RedstoneErrorLogging.ErrorChannelInactivityTime" = 350
+# Stock 180 sends one packet per frame per peer at high FPS; 60 Hz reduces queue buildup and reordering.
+"RedstoneGlobals.DesiredPacketRate" = 60
 "RedstoneGlobals.EnableIceKeepAlives" = true
 # Stock 1264 exceeds ~1180 B QUIC/proxy datagram MTUs.
 "RedstoneGlobals.PacketPayloadSize" = 1100
