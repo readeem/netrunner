@@ -26,7 +26,7 @@ dependencies = [
 
 [[package]]
 name = "netrunner-core"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "serde",
  "toml",
@@ -34,7 +34,7 @@ dependencies = [
 
 [[package]]
 name = "netrunner-dll"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "netrunner-core",
  "windows-sys",
@@ -42,7 +42,7 @@ dependencies = [
 
 [[package]]
 name = "netrunner-test-host"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "windows-sys",
 ]
